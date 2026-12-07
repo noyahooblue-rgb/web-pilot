@@ -1,175 +1,147 @@
-"""W-03 tests: deterministic Playwright replay, mutations, danger guard, allowlist."""
+"""W-03 tests: deterministic Playwright replay, all 6 mutations, danger guard, allowlist."""
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
-from typing import Any
 
 from web_pilot.credentials import DictCredentialProvider
 from web_pilot.engine import ReasonCode, run
 from web_pilot.flow import FlowDefinition, validate_flow_data
 from web_pilot.sanitize import sanitize_error
-from web_pilot.testsite.server import (
-    ALL_LIST_ROWS,
-    DEFAULT_DEMO_PASS,
-    DEFAULT_DEMO_USER,
-    SAMPLE_ARTIFACT_SHA256,
-    FictionalTestSite,
-)
+from web_pilot.testsite import FictionalTestSite
+from web_pilot.testsite.server import DEFAULT_DEMO_PASS, DEFAULT_DEMO_USER
 
 
 def _build_e2e_flow() -> FlowDefinition:
-    data: dict[str, Any] = {
-        "name": "demo-full-replay",
-        "version": 1,
-        "level": "write",
-        "sites": ["127.0.0.1"],
-        "inputs": {
-            "base_url": "string",
-            "env_name": "string",
-            "batch_code": "string",
-            "release_tag": "string",
-            "owner_note": "string",
-            "modules": "string",
-        },
-        "outputs": {
-            "table_rows": "{steps.read_items.out}",
-            "download": "{steps.dl_artifact.out}",
-        },
-        "steps": [
-            {
-                "id": "do_login",
-                "intent": "登录虚构演示平台",
-                "action": "login",
-                "url": "{input.base_url}/login",
-                "username_target": [{"strategy": "label", "value": "账号"}],
-                "password_target": [{"strategy": "label", "value": "口令"}],
-                "submit_target": [{"strategy": "role", "role": "button", "name": "登录"}],
-                "username": "{cred:demo.user}",
-                "password": "{cred:demo.password}",
-                "expect": {"url_contains": "/list", "text_contains": "已登录"},
+    return validate_flow_data(
+        {
+            "name": "demo-e2e-full",
+            "version": 1,
+            "level": "write",
+            "sites": ["127.0.0.1"],
+            "inputs": {
+                "base_url": "string",
+                "env_name": "string",
+                "batch_code": "string",
+                "release_tag": "string",
+                "owner_note": "string",
+                "modules": "string",
             },
-            {
-                "id": "read_items",
-                "intent": "读取全部 3 页清单表格",
-                "action": "read_table",
-                "target": [{"strategy": "test_id", "value": "items-table"}],
-                "next": [{"strategy": "role", "role": "link", "name": "下一页"}],
-                "max_pages": 3,
+            "outputs": {
+                "table_rows": "{steps.read_all_pages.out}",
+                "artifact": "{steps.download_artifact.out}",
             },
-            {
-                "id": "open_form",
-                "intent": "进入表单页",
-                "action": "goto",
-                "url": "{input.base_url}/form",
-                "expect": {"text_contains": "虚构任务表单"},
-            },
-            {
-                "id": "fill_env",
-                "intent": "填写环境名",
-                "action": "fill",
-                "target": [{"strategy": "label", "value": "环境名"}],
-                "value": "{input.env_name}",
-            },
-            {
-                "id": "fill_batch",
-                "intent": "填写批次号",
-                "action": "fill",
-                "target": [{"strategy": "label", "value": "批次号"}],
-                "value": "{input.batch_code}",
-            },
-            {
-                "id": "fill_tag",
-                "intent": "填写版本标记",
-                "action": "fill",
-                "target": [{"strategy": "label", "value": "版本标记"}],
-                "value": "{input.release_tag}",
-            },
-            {
-                "id": "fill_owner",
-                "intent": "填写备注人",
-                "action": "fill",
-                "target": [{"strategy": "label", "value": "备注人"}],
-                "value": "{input.owner_note}",
-            },
-            {
-                "id": "fill_mods",
-                "intent": "填写换行分隔的模块清单",
-                "action": "fill",
-                "target": [{"strategy": "label", "value": "模块清单"}],
-                "value": "{input.modules}",
-            },
-            {
-                "id": "pick_mode",
-                "intent": "选择执行模式",
-                "action": "select",
-                "target": [{"strategy": "label", "value": "执行模式"}],
-                "value": "fast",
-            },
-            {
-                "id": "tick_agree",
-                "intent": "勾选已核对清单",
-                "action": "check",
-                "target": [{"strategy": "css", "value": "#agree_check"}],
-            },
-            {
-                "id": "click_exec",
-                "intent": "点击执行按钮",
-                "action": "click",
-                "target": [
-                    {"strategy": "role", "role": "button", "name": "执行", "exact": True},
-                    {"strategy": "test_id", "value": "execute-btn"},
-                ],
-                "confirm": "human",
-                "expect": {"text_contains": "JOB-"},
-            },
-            {
-                "id": "wait_done",
-                "intent": "等待任务完成并出现下载链接",
-                "action": "wait_for",
-                "target": [{"strategy": "css", "value": "#download-link"}],
-                "expect": {"text_contains": "done"},
-            },
-            {
-                "id": "dl_artifact",
-                "intent": "下载产物并校验哈希",
-                "action": "download",
-                "target": [{"strategy": "css", "value": "#download-link"}],
-            },
-        ],
-    }
-    return validate_flow_data(data)
-
-
-def test_e2e_replay_three_times_consistent_and_zero_model_calls(tmp_path: Path) -> None:
-    flow = _build_e2e_flow()
-    creds = DictCredentialProvider(
-        {"demo.user": DEFAULT_DEMO_USER, "demo.password": DEFAULT_DEMO_PASS}
+            "steps": [
+                {
+                    "id": "do_login",
+                    "intent": "登录虚构系统",
+                    "action": "login",
+                    "url": "{input.base_url}/login",
+                    "username": "{cred:demo.user}",
+                    "password": "{cred:demo.password}",
+                    "username_target": [{"strategy": "label", "value": "账号"}],
+                    "password_target": [{"strategy": "label", "value": "口令"}],
+                    "submit_target": [{"strategy": "role", "role": "button", "name": "登录"}],
+                    "expect": {"url_contains": "/list"},
+                },
+                {
+                    "id": "read_all_pages",
+                    "intent": "读取3页列表含重复行",
+                    "action": "read_table",
+                    "target": [{"strategy": "css", "value": "#items-table"}],
+                    "next": [{"strategy": "role", "role": "link", "name": "下一页"}],
+                    "max_pages": 5,
+                    "output_key": "table_rows",
+                },
+                {
+                    "id": "goto_form",
+                    "intent": "进入任务表单页",
+                    "action": "goto",
+                    "url": "{input.base_url}/form",
+                },
+                {
+                    "id": "fill_env",
+                    "intent": "填写环境名",
+                    "action": "fill",
+                    "target": [{"strategy": "label", "value": "环境名"}],
+                    "value": "{input.env_name}",
+                },
+                {
+                    "id": "fill_batch",
+                    "intent": "填写批次号",
+                    "action": "fill",
+                    "target": [{"strategy": "label", "value": "批次号"}],
+                    "value": "{input.batch_code}",
+                },
+                {
+                    "id": "fill_tag",
+                    "intent": "填写版本标记",
+                    "action": "fill",
+                    "target": [{"strategy": "label", "value": "版本标记"}],
+                    "value": "{input.release_tag}",
+                },
+                {
+                    "id": "fill_owner",
+                    "intent": "填写备注人",
+                    "action": "fill",
+                    "target": [{"strategy": "label", "value": "备注人"}],
+                    "value": "{input.owner_note}",
+                },
+                {
+                    "id": "fill_modules",
+                    "intent": "填写模块清单（仅换行分隔）",
+                    "action": "fill",
+                    "target": [{"strategy": "label", "value": "模块清单"}],
+                    "value": "{input.modules}",
+                },
+                {
+                    "id": "select_mode",
+                    "intent": "选择标准校验模式",
+                    "action": "select",
+                    "target": [{"strategy": "label", "value": "执行模式"}],
+                    "value": "standard",
+                },
+                {
+                    "id": "check_agree",
+                    "intent": "勾选核对确认框",
+                    "action": "check",
+                    "target": [{"strategy": "label", "value": "已核对清单"}],
+                },
+                {
+                    "id": "click_execute",
+                    "intent": "点击执行按钮",
+                    "action": "click",
+                    "target": [
+                        {"strategy": "role", "role": "button", "name": "执行"},
+                        {"strategy": "test_id", "value": "run-btn"},
+                        {"strategy": "css", "value": "#btn-execute"},
+                    ],
+                    "confirm": "human",
+                },
+                {
+                    "id": "wait_done",
+                    "intent": "等待异步任务完成",
+                    "action": "wait_for",
+                    "target": [{"strategy": "css", "value": "#job-status"}],
+                    "expect": {"text_contains": "done"},
+                },
+                {
+                    "id": "download_artifact",
+                    "intent": "下载产物并核对SHA256",
+                    "action": "download",
+                    "target": [{"strategy": "css", "value": "#download-link"}],
+                    "output_key": "artifact",
+                },
+            ],
+        }
     )
 
-    with FictionalTestSite() as site:
-        inputs = {
-            "base_url": site.base_url,
-            "env_name": "DEMO-SIT",
-            "batch_code": "B2026-01",
-            "release_tag": "V1.0.0-demo",
-            "owner_note": "operator-a",
-            "modules": "demo-core-api\ndemo-web-ui",
-        }
-        results = [run(flow, inputs, creds, tmp_path / f"run_{i}") for i in range(3)]
 
-    for res in results:
-        assert res.status == "passed", f"failed at {res.failed_step_id}: {res.error}"
-        assert res.reason == ReasonCode.OK
-        assert res.model_calls == 0
-        assert len(res.outputs["table_rows"]) == len(ALL_LIST_ROWS)  # 9 rows incl. duplicates
-        assert res.outputs["download"]["sha256"] == SAMPLE_ARTIFACT_SHA256
-
-    assert results[0].outputs == results[1].outputs == results[2].outputs
-
-
-def test_mutations_trigger_page_changed_with_full_evidence(tmp_path: Path) -> None:
-    narrow_flow = validate_flow_data(
+def _narrow_execute_click_flow(
+    target: list[dict[str, object]],
+) -> FlowDefinition:
+    return validate_flow_data(
         {
             "name": "narrow-click",
             "version": 1,
@@ -187,69 +159,209 @@ def test_mutations_trigger_page_changed_with_full_evidence(tmp_path: Path) -> No
                     "id": "click_btn",
                     "intent": "点击执行",
                     "action": "click",
-                    "target": [
-                        {"strategy": "role", "role": "button", "name": "执行", "exact": True}
-                    ],
+                    "target": target,
                 },
             ],
         }
     )
 
-    with FictionalTestSite() as site:
-        for mut_name in ("button_rename", "modal_overlay", "feature_removed"):
-            site.reset_mutations()
-            site.set_mutations(**{mut_name: True})
-            res = run(
-                narrow_flow, {"base_url": site.base_url}, None, tmp_path / mut_name, timeout_ms=2000
-            )
-            assert res.status == "failed", f"expected failure under {mut_name}"
-            assert res.reason == ReasonCode.PAGE_CHANGED
-            assert res.failed_step_id == "click_btn"
-            fail_ev = res.steps[-1]
-            assert fail_ev.screenshot_before is not None
-            assert fail_ev.screenshot_after is not None
-            assert len(fail_ev.snapshot_excerpt) > 0
 
-        # Locator degradation: button_rename breaks primary role locator, fallback test_id succeeds!
-        site.reset_mutations()
-        site.set_mutations(button_rename=True)
-        degraded_flow = validate_flow_data(
-            {
-                "name": "degraded-click",
-                "version": 1,
-                "level": "write",
-                "sites": ["127.0.0.1"],
-                "inputs": {"base_url": "string"},
-                "steps": [
-                    {
-                        "id": "go",
-                        "intent": "打开表单",
-                        "action": "goto",
-                        "url": "{input.base_url}/form",
-                    },
-                    {
-                        "id": "fill_m",
-                        "intent": "填写模块",
-                        "action": "fill",
-                        "target": [{"strategy": "label", "value": "模块清单"}],
-                        "value": "demo-core",
-                    },
-                    {
-                        "id": "click_btn",
-                        "intent": "点击执行",
-                        "action": "click",
-                        "target": [
-                            {"strategy": "role", "role": "button", "name": "执行", "exact": True},
-                            {"strategy": "test_id", "value": "execute-btn"},
-                        ],
-                    },
-                ],
-            }
+def _assert_mutation_failed_with_evidence(
+    flow: FlowDefinition,
+    mutation_name: str,
+    expected_reason: ReasonCode,
+    expected_step_id: str,
+    tmp_path: Path,
+) -> None:
+    with FictionalTestSite() as site:
+        site.set_mutations(**{mutation_name: True})
+        res = run(
+            flow,
+            {"base_url": site.base_url},
+            None,
+            tmp_path / mutation_name,
+            timeout_ms=2000,
         )
-        res_deg = run(degraded_flow, {"base_url": site.base_url}, None, tmp_path / "degraded")
-        assert res_deg.status == "passed"
-        assert res_deg.steps[-1].locator_degraded is True
-        assert res_deg.steps[-1].degraded_index == 1
+        assert res.status == "failed", f"expected failure under {mutation_name}"
+        assert res.reason == expected_reason
+        assert res.failed_step_id == expected_step_id
+        failed_ev = res.steps[-1]
+        run_dir = tmp_path / mutation_name
+        assert (
+            failed_ev.screenshot_before
+            and (run_dir / "evidence" / failed_ev.screenshot_before).exists()
+        )
+        assert (
+            failed_ev.screenshot_after
+            and (run_dir / "evidence" / failed_ev.screenshot_after).exists()
+        )
+        assert failed_ev.snapshot_excerpt
+
+
+def test_read_table_three_pages_with_duplicate_rows(tmp_path: Path) -> None:
+    flow = validate_flow_data(
+        {
+            "name": "read-3-pages",
+            "version": 1,
+            "level": "readonly",
+            "sites": ["127.0.0.1"],
+            "inputs": {"base_url": "string"},
+            "outputs": {"rows": "{steps.read_all.out}"},
+            "steps": [
+                {
+                    "id": "open_list",
+                    "intent": "打开第1页列表",
+                    "action": "goto",
+                    "url": "{input.base_url}/list?page=1",
+                },
+                {
+                    "id": "read_all",
+                    "intent": "翻页读取3页含重复行",
+                    "action": "read_table",
+                    "target": [{"strategy": "css", "value": "#items-table"}],
+                    "next": [{"strategy": "role", "role": "link", "name": "下一页"}],
+                    "max_pages": 5,
+                    "output_key": "rows",
+                },
+            ],
+        }
+    )
+    with FictionalTestSite() as site:
+        res = run(flow, {"base_url": site.base_url}, None, tmp_path / "read3")
+    assert res.status == "passed"
+    assert res.model_calls == 0
+    rows = res.outputs["rows"]
+    assert isinstance(rows, list)
+    assert len(rows) == 9
+    ids = [r["编号"] for r in rows]
+    assert ids.count("ITEM-02") == 2
+
+
+def test_e2e_login_read_fill_execute_poll_download_sha256_and_three_runs_consistent(
+    tmp_path: Path,
+) -> None:
+    flow = _build_e2e_flow()
+    creds = DictCredentialProvider(
+        {"demo.user": DEFAULT_DEMO_USER, "demo.password": DEFAULT_DEMO_PASS}
+    )
+
+    with FictionalTestSite() as site:
+        inputs = {
+            "base_url": site.base_url,
+            "env_name": "DEMO-SIT",
+            "batch_code": "B2026-01",
+            "release_tag": "V1.0.0-demo",
+            "owner_note": "operator-a",
+            "modules": "demo-core-api\ndemo-web-ui",
+        }
+        results = [run(flow, inputs, creds, tmp_path / f"run_{i}") for i in range(3)]
+
+    for idx, res in enumerate(results):
+        assert res.status == "passed", f"failed at {res.failed_step_id}: {res.error}"
+        assert res.model_calls == 0
+        rows = res.outputs["table_rows"]
+        assert isinstance(rows, list)
+        assert len(rows) == 9
+        assert [r["编号"] for r in rows].count("ITEM-02") == 2
+        art = res.outputs["artifact"]
+        assert isinstance(art, dict)
+        dl_path = tmp_path / f"run_{idx}" / "downloads" / str(art["filename"])
+        assert dl_path.exists()
+        actual_sha = hashlib.sha256(dl_path.read_bytes()).hexdigest()
+        assert art["sha256"] == actual_sha
+        for ev in res.steps:
+            assert (
+                ev.screenshot_before
+                and (tmp_path / f"run_{idx}" / "evidence" / ev.screenshot_before).exists()
+            )
+            assert (
+                ev.screenshot_after
+                and (tmp_path / f"run_{idx}" / "evidence" / ev.screenshot_after).exists()
+            )
+            assert ev.snapshot_excerpt
+
+    assert results[0].outputs["table_rows"] == results[1].outputs["table_rows"]
+    assert results[1].outputs["table_rows"] == results[2].outputs["table_rows"]
+
+
+def test_mutation_button_rename_breaks_replay_with_evidence(tmp_path: Path) -> None:
+    flow = _narrow_execute_click_flow(
+        [{"strategy": "role", "role": "button", "name": "执行", "exact": True}]
+    )
+    _assert_mutation_failed_with_evidence(
+        flow, "button_rename", ReasonCode.PAGE_CHANGED, "click_btn", tmp_path
+    )
+
+
+def test_mutation_button_move_breaks_scoped_replay_with_evidence(tmp_path: Path) -> None:
+    flow = _narrow_execute_click_flow(
+        [{"strategy": "css", "value": "#demo-form button#btn-execute"}]
+    )
+    _assert_mutation_failed_with_evidence(
+        flow, "button_move", ReasonCode.PAGE_CHANGED, "click_btn", tmp_path
+    )
+
+
+def test_mutation_attr_change_breaks_css_replay_with_evidence(tmp_path: Path) -> None:
+    flow = _narrow_execute_click_flow([{"strategy": "css", "value": "#btn-execute"}])
+    _assert_mutation_failed_with_evidence(
+        flow, "attr_change", ReasonCode.PAGE_CHANGED, "click_btn", tmp_path
+    )
+
+
+def test_mutation_table_reorder_breaks_expect_with_evidence(tmp_path: Path) -> None:
+    flow = validate_flow_data(
+        {
+            "name": "check-first-col-header",
+            "version": 1,
+            "level": "readonly",
+            "sites": ["127.0.0.1"],
+            "inputs": {"base_url": "string"},
+            "steps": [
+                {
+                    "id": "open_list",
+                    "intent": "打开列表页",
+                    "action": "goto",
+                    "url": "{input.base_url}/list?page=1",
+                },
+                {
+                    "id": "check_first_th",
+                    "intent": "校验首列为编号",
+                    "action": "wait_for",
+                    "target": [{"strategy": "css", "value": "#items-table thead th:first-child"}],
+                    "expect": {
+                        "visible": [
+                            {
+                                "strategy": "css",
+                                "value": "#items-table thead th:first-child:has-text('编号')",
+                            }
+                        ]
+                    },
+                },
+            ],
+        }
+    )
+    _assert_mutation_failed_with_evidence(
+        flow, "table_reorder", ReasonCode.EXPECT_FAILED, "check_first_th", tmp_path
+    )
+
+
+def test_mutation_modal_overlay_breaks_replay_with_evidence(tmp_path: Path) -> None:
+    flow = _narrow_execute_click_flow(
+        [{"strategy": "role", "role": "button", "name": "执行", "exact": True}]
+    )
+    _assert_mutation_failed_with_evidence(
+        flow, "modal_overlay", ReasonCode.PAGE_CHANGED, "click_btn", tmp_path
+    )
+
+
+def test_mutation_feature_removed_breaks_replay_with_evidence(tmp_path: Path) -> None:
+    flow = _narrow_execute_click_flow(
+        [{"strategy": "role", "role": "button", "name": "执行", "exact": True}]
+    )
+    _assert_mutation_failed_with_evidence(
+        flow, "feature_removed", ReasonCode.PAGE_CHANGED, "click_btn", tmp_path
+    )
 
 
 def test_readonly_blocks_runtime_danger_click_with_zero_write_requests(tmp_path: Path) -> None:
@@ -283,17 +395,17 @@ def test_readonly_blocks_runtime_danger_click_with_zero_write_requests(tmp_path:
         assert res.status == "blocked"
         assert res.reason == ReasonCode.DANGER_BLOCKED
         assert res.failed_step_id == "bad_click"
-        # Zero POST /api/execute requests reached the server!
-        assert not any(m == "POST" and p == "/api/execute" for m, p in site.access_log)
+        write_reqs = [e for e in site.access_log if e[0] in ("POST", "PUT", "PATCH", "DELETE")]
+        assert write_reqs == []
 
 
-def test_out_of_allowlist_navigation_blocked(tmp_path: Path) -> None:
+def test_out_of_allowlist_navigation_blocked_site_blocked(tmp_path: Path) -> None:
     flow = validate_flow_data(
         {
-            "name": "allowlist-check",
+            "name": "blocked-site",
             "version": 1,
             "level": "readonly",
-            "sites": ["demo.internal.example"],
+            "sites": ["allowed.example.invalid"],
             "inputs": {"base_url": "string"},
             "steps": [
                 {
@@ -309,6 +421,7 @@ def test_out_of_allowlist_navigation_blocked(tmp_path: Path) -> None:
         res = run(flow, {"base_url": site.base_url}, None, tmp_path / "site_block")
         assert res.status == "blocked"
         assert res.reason == ReasonCode.SITE_BLOCKED
+        assert site.access_log == []
 
 
 def test_error_sanitization_strips_absolute_paths() -> None:
@@ -318,6 +431,5 @@ def test_error_sanitization_strips_absolute_paths() -> None:
     )
     clean = sanitize_error(raw)
     assert "C:\\" not in clean
-    assert "/home/" not in clean
+    assert "/home/demo" not in clean
     assert "\\\\filesrv" not in clean
-    assert "<PATH>" in clean

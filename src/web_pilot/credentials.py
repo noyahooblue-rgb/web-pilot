@@ -153,6 +153,14 @@ class LocalEncryptedCredentialStore(CredentialProvider):
         if self._store_path.exists():
             self._cache = self._load_all()
 
+    @property
+    def backend_name(self) -> str:
+        return "dpapi" if self._cipher._use_dpapi else "fernet"
+
+    @property
+    def key_path(self) -> Path:
+        return self._cipher._key_path
+
     def _load_all(self) -> dict[str, str]:
         try:
             raw = self._cipher.decrypt(self._store_path.read_bytes())
