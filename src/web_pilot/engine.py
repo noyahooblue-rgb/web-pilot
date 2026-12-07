@@ -1,0 +1,855 @@
+"""Deterministic Playwright replay engine with evidence, allowlist, danger guard, and HITL."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import time
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, cast
+
+from playwright.sync_api import Browser, BrowserContext, Locator, Page, sync_playwright
+
+from web_pilot.credentials import (
+    CredentialError,
+    CredentialProvider,
+    EncryptedStorageStateVault,
+    collect_secrets,
+)
+from web_pilot.flow import (
+    FlowDefinition,
+    FlowStep,
+    LocatorCandidate,
+    StepExpect,
+    matches_danger_keyword,
+)
+from web_pilot.hitl import detect_human_needed
+from web_pilot.sanitize import sanitize_error, scrub_secrets
+
+_VAR_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_.:-]+)\}")
+
+
+class ReasonCode(StrEnum):
+    OK = "OK"
+    PAGE_CHANGED = "PAGE_CHANGED"
+    EXPECT_FAILED = "EXPECT_FAILED"
+    SITE_BLOCKED = "SITE_BLOCKED"
+    DANGER_BLOCKED = "DANGER_BLOCKED"
+    HUMAN_NEEDED = "HUMAN_NEEDED"
+    TIMEOUT = "TIMEOUT"
+    INVALID_FLOW = "INVALID_FLOW"
+    CREDENTIAL_ERROR = "CREDENTIAL_ERROR"
+
+
+@dataclass
+class StepEvidence:
+    step_id: str
+    action: str
+    status: str  # passed | failed | human_needed | blocked
+    reason: ReasonCode
+    duration_ms: int
+    screenshot_before: str | None = None
+    screenshot_after: str | None = None
+    snapshot_excerpt: str = ""
+    locator_degraded: bool = False
+    degraded_index: int = 0
+    error: str = ""
+    output: Any = None
+
+
+@dataclass
+class RunResult:
+    status: str  # passed | failed | human_needed | blocked
+    reason: ReasonCode
+    outputs: dict[str, Any] = field(default_factory=dict)
+    steps: list[StepEvidence] = field(default_factory=list)
+    failed_step_id: str | None = None
+    error: str = ""
+    model_calls: int = 0
+
+
+def _is_site_allowed(url: str, allowed_sites: tuple[str, ...]) -> bool:
+    if not url or url in {"about:blank", "chrome://newtab/"}:
+        return True
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    netloc = parsed.netloc.lower()
+    if not host:
+        return False
+    for raw_site in allowed_sites:
+        s = raw_site.strip().lower()
+        if s.startswith("http://") or s.startswith("https://"):
+            sp = urllib.parse.urlsplit(s)
+            s_host = (sp.hostname or "").lower()
+            s_netloc = sp.netloc.lower()
+            if netloc == s_netloc or host == s_host or host.endswith("." + s_host):
+                return True
+        else:
+            if netloc == s or host == s or host.endswith("." + s):
+                return True
+    return False
+
+
+def _resolve_value(
+    template: str,
+    *,
+    inputs: dict[str, Any],
+    step_outputs: dict[str, Any],
+    creds: CredentialProvider | None,
+) -> tuple[str, bool]:
+    """Resolve {input.*}, {steps.*.out}, and {cred:*} templates.
+
+    Returns (resolved_string, contained_credential).
+    """
+    used_cred = False
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal used_cred
+        expr = m.group(1)
+        if expr.startswith("cred:"):
+            used_cred = True
+            if creds is None:
+                raise CredentialError(f"no credential provider for {expr}")
+            return creds.get(expr[5:])
+        if expr.startswith("input."):
+            key = expr[6:]
+            if key not in inputs:
+                raise ValueError(f"missing runtime input: {key}")
+            return str(inputs[key])
+        if expr.startswith("steps."):
+            parts = expr.split(".")
+            if len(parts) >= 3 and parts[2] == "out":
+                sid = parts[1]
+                val = step_outputs.get(sid)
+                if len(parts) == 3:
+                    return str(val)
+                if isinstance(val, dict):
+                    return str(val.get(parts[3], ""))
+        raise ValueError(f"unresolved template expression: {{{expr}}}")
+
+    return _VAR_TOKEN_RE.sub(_repl, template), used_cred
+
+
+def _build_locator(page: Page, cand: LocatorCandidate) -> Locator:
+    st = cand.strategy
+    if st == "role":
+        if cand.name:
+            return page.get_by_role(cand.role, name=cand.name, exact=cand.exact)  # type: ignore[arg-type]
+        return page.get_by_role(cand.role)  # type: ignore[arg-type]
+    if st == "label":
+        return page.get_by_label(cand.value or cand.name, exact=cand.exact)
+    if st == "text":
+        return page.get_by_text(cand.value or cand.name, exact=cand.exact)
+    if st == "test_id":
+        return page.get_by_test_id(cand.value or cand.name)
+    if st == "css":
+        return page.locator(cand.value)
+    raise ValueError(f"unsupported locator strategy: {st}")
+
+
+def _resolve_locator(
+    page: Page,
+    candidates: tuple[LocatorCandidate, ...],
+) -> tuple[Locator | None, int]:
+    """Try locator candidates in order; return first unique visible match and its index."""
+    for idx, cand in enumerate(candidates):
+        try:
+            loc = _build_locator(page, cand)
+            if loc.count() == 1 and loc.first.is_visible():
+                return loc.first, idx
+        except Exception:
+            continue
+    return None, -1
+
+
+def _capture_snapshot_excerpt(page: Page, secrets: list[str], limit: int = 1200) -> str:
+    """Capture a scrubbed text excerpt of the current page, masking password inputs."""
+    try:
+        # Mask any password input values before reading DOM text.
+        body_text = str(
+            page.evaluate(
+                """() => {
+                    const clone = document.body ? document.body.cloneNode(true) : null;
+                    if (!clone) return "";
+                    clone.querySelectorAll("input[type='password']").forEach(el => {
+                        el.setAttribute("value", "***");
+                    });
+                    return (clone.innerText || "").trim();
+                }"""
+            )
+        )
+    except Exception:
+        body_text = ""
+    scrubbed = scrub_secrets(body_text, secrets)
+    return scrubbed[:limit]
+
+
+def _check_danger_element(
+    loc: Locator,
+    candidates: tuple[LocatorCandidate, ...],
+    danger_keywords: tuple[str, ...],
+) -> str | None:
+    """Check declared locator text and live DOM text/attributes against danger keywords.
+
+    Fail-closed (S4): if neither inner_text nor identifying attributes can be read from
+    the live element, return '<unreadable_element>' rather than allowing the click.
+    """
+    for cand in candidates:
+        hit = matches_danger_keyword(cand.display_text(), danger_keywords)
+        if hit is not None:
+            return hit
+    snippets: list[str] = []
+    try:
+        txt = str(loc.inner_text(timeout=1000)).strip()
+        if txt:
+            snippets.append(txt)
+    except Exception:
+        pass
+    for attr in ("aria-label", "value", "title", "name"):
+        try:
+            v = loc.get_attribute(attr, timeout=500)
+            if v and str(v).strip():
+                snippets.append(str(v).strip())
+        except Exception:
+            pass
+    if not snippets:
+        return "<unreadable_element>"
+    for text in snippets:
+        hit = matches_danger_keyword(text, danger_keywords)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _check_expect(page: Page, expect: StepExpect, timeout_ms: int) -> str | None:
+    """Verify step completion expectations; return failure description or None if satisfied."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    last_err = ""
+    while time.monotonic() <= deadline:
+        ok = True
+        if expect.url_contains and expect.url_contains not in page.url:
+            ok = False
+            last_err = f"expected url containing '{expect.url_contains}', got '{page.url}'"
+        if ok and expect.text_contains:
+            try:
+                body = str(page.locator("body").inner_text(timeout=1000))
+            except Exception:
+                body = ""
+            if expect.text_contains not in body:
+                ok = False
+                last_err = f"expected page text containing '{expect.text_contains}'"
+        if ok and expect.visible:
+            loc, _ = _resolve_locator(page, expect.visible)
+            if loc is None:
+                ok = False
+                last_err = "expected element to be visible"
+        if ok and expect.hidden:
+            loc, _ = _resolve_locator(page, expect.hidden)
+            if loc is not None:
+                ok = False
+                last_err = "expected element to be hidden"
+        if ok:
+            return None
+        time.sleep(0.05)
+    return last_err or "expectation not satisfied"
+
+
+def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
+    env_bin = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", "").strip()
+    if env_bin:
+        return cast(Browser, pw.chromium.launch(headless=headless, executable_path=env_bin))
+    try:
+        return cast(Browser, pw.chromium.launch(headless=headless))
+    except Exception:
+        for candidate in (
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
+        ):
+            if shutil.which(candidate) or Path(candidate).exists():
+                return cast(
+                    Browser,
+                    pw.chromium.launch(headless=headless, executable_path=candidate),
+                )
+        raise
+
+
+def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
+    headers = [str(h).strip() for h in table_loc.locator("thead th").all_inner_texts()]
+    rows_out: list[dict[str, str]] = []
+    tr_list = table_loc.locator("tbody tr")
+    for idx in range(tr_list.count()):
+        cells = [str(c).strip() for c in tr_list.nth(idx).locator("td").all_inner_texts()]
+        if headers and len(headers) == len(cells):
+            rows_out.append(dict(zip(headers, cells, strict=False)))
+        else:
+            rows_out.append({f"col_{i}": v for i, v in enumerate(cells)})
+    return rows_out
+
+
+def run(
+    flow: FlowDefinition,
+    inputs: dict[str, Any] | None,
+    creds: CredentialProvider | None,
+    workdir: Path | str,
+    *,
+    headless: bool = True,
+    timeout_ms: int = 8000,
+    start_step_id: str | None = None,
+    initial_outputs: dict[str, Any] | None = None,
+    storage_state_path: Path | None = None,
+    storage_state_ttl_seconds: float = 3600.0,
+    now_fn: Callable[[], float] | None = None,
+    human_continue_hook: Callable[[Page, str], None] | None = None,
+    confirm_hook: Callable[[str, str, str], bool] | None = None,
+    stop_before_confirm: bool = False,
+) -> RunResult:
+    """Execute a validated FlowDefinition deterministically with zero model calls (W-03/W-04)."""
+    wd = Path(workdir)
+    ev_dir = wd / "evidence"
+    dl_dir = wd / "downloads"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
+    run_inputs = dict(inputs or {})
+    step_outputs: dict[str, Any] = dict(initial_outputs or {})
+    secrets = collect_secrets(creds)
+    evidence_list: list[StepEvidence] = []
+
+    vault: EncryptedStorageStateVault | None = None
+    loaded_state: dict[str, Any] | None = None
+    if storage_state_path is not None:
+        vault = EncryptedStorageStateVault(
+            storage_state_path,
+            ttl_seconds=storage_state_ttl_seconds,
+            force_fernet=True,
+        )
+        ts = now_fn() if now_fn is not None else time.time()
+        loaded_state = vault.load(now=ts)
+
+    steps_to_run = list(flow.steps)
+    if start_step_id is not None:
+        ids = [s.id for s in steps_to_run]
+        if start_step_id not in ids:
+            return RunResult(
+                status="failed",
+                reason=ReasonCode.INVALID_FLOW,
+                error=f"start_step_id not found: {start_step_id}",
+                model_calls=0,
+            )
+        steps_to_run = steps_to_run[ids.index(start_step_id) :]
+
+    with sync_playwright() as pw:
+        browser = _launch_chromium(pw, headless=headless)
+        ctx_kwargs: dict[str, Any] = {"accept_downloads": True}
+        if loaded_state is not None:
+            ctx_kwargs["storage_state"] = loaded_state
+        context: BrowserContext = browser.new_context(**ctx_kwargs)
+        in_login_step = [False]
+        if flow.level == "readonly":
+            # S4 network-level readonly fallback: block non-GET/HEAD/OPTIONS outside login steps.
+            def _readonly_route_guard(route: Any) -> None:
+                method = str(route.request.method).upper()
+                if method not in {"GET", "HEAD", "OPTIONS"} and not in_login_step[0]:
+                    route.abort("blockedbyclient")
+                else:
+                    route.continue_()
+
+            context.route("**/*", _readonly_route_guard)
+
+        page: Page = context.new_page()
+        page.set_default_timeout(timeout_ms)
+
+        try:
+            for step in steps_to_run:
+                # M6: verification replay stops cleanly before the first confirm:human step
+                if stop_before_confirm and step.confirm == "human":
+                    break
+                attempts = step.retries + 1
+                step_ev: StepEvidence | None = None
+                for _attempt in range(attempts):
+                    in_login_step[0] = step.action == "login"
+                    try:
+                        step_ev = _execute_step(
+                            page=page,
+                            context=context,
+                            flow=flow,
+                            step=step,
+                            inputs=run_inputs,
+                            step_outputs=step_outputs,
+                            creds=creds,
+                            secrets=secrets,
+                            ev_dir=ev_dir,
+                            dl_dir=dl_dir,
+                            default_timeout_ms=timeout_ms,
+                            vault=vault,
+                            has_loaded_state=loaded_state is not None,
+                            now_fn=now_fn,
+                            human_continue_hook=human_continue_hook,
+                            confirm_hook=confirm_hook,
+                            stop_before_confirm=stop_before_confirm,
+                        )
+                    finally:
+                        in_login_step[0] = False
+                    if step_ev.status in {"passed", "stopped_before_confirm"}:
+                        break
+                    # Never retry security blocks or HITL stops
+                    if step_ev.reason in {
+                        ReasonCode.DANGER_BLOCKED,
+                        ReasonCode.SITE_BLOCKED,
+                        ReasonCode.HUMAN_NEEDED,
+                        ReasonCode.CREDENTIAL_ERROR,
+                    }:
+                        break
+                assert step_ev is not None
+                if step_ev.status == "stopped_before_confirm":
+                    break
+                evidence_list.append(step_ev)
+                if step_ev.status != "passed":
+                    return RunResult(
+                        status=step_ev.status,
+                        reason=step_ev.reason,
+                        outputs=_collect_flow_outputs(flow, run_inputs, step_outputs, creds),
+                        steps=evidence_list,
+                        failed_step_id=step.id,
+                        error=step_ev.error,
+                        model_calls=0,
+                    )
+                if step_ev.output is not None:
+                    step_outputs[step.id] = step_ev.output
+                    if step.output_key:
+                        step_outputs[step.output_key] = step_ev.output
+        finally:
+            context.close()
+            browser.close()
+
+    return RunResult(
+        status="passed",
+        reason=ReasonCode.OK,
+        outputs=_collect_flow_outputs(flow, run_inputs, step_outputs, creds),
+        steps=evidence_list,
+        model_calls=0,
+    )
+
+
+def _collect_flow_outputs(
+    flow: FlowDefinition,
+    inputs: dict[str, Any],
+    step_outputs: dict[str, Any],
+    creds: CredentialProvider | None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, expr in flow.outputs.items():
+        if expr.startswith("{steps.") and expr.endswith(".out}"):
+            sid = expr[len("{steps.") : -len(".out}")]
+            if sid in step_outputs:
+                out[k] = step_outputs[sid]
+            continue
+        try:
+            val, _ = _resolve_value(expr, inputs=inputs, step_outputs=step_outputs, creds=creds)
+            out[k] = val
+        except Exception:
+            continue
+    return out
+
+
+def _execute_step(
+    *,
+    page: Page,
+    context: BrowserContext,
+    flow: FlowDefinition,
+    step: FlowStep,
+    inputs: dict[str, Any],
+    step_outputs: dict[str, Any],
+    creds: CredentialProvider | None,
+    secrets: list[str],
+    ev_dir: Path,
+    dl_dir: Path,
+    default_timeout_ms: int,
+    vault: EncryptedStorageStateVault | None,
+    has_loaded_state: bool,
+    now_fn: Callable[[], float] | None,
+    human_continue_hook: Callable[[Page, str], None] | None,
+    confirm_hook: Callable[[str, str, str], bool] | None,
+    stop_before_confirm: bool,
+) -> StepEvidence:
+    t0 = time.monotonic()
+    step_timeout = step.timeout_ms or default_timeout_ms
+    before_path = ev_dir / f"{step.id}_before.png"
+    after_path = ev_dir / f"{step.id}_after.png"
+    try:
+        page.screenshot(path=str(before_path))
+        before_str: str | None = before_path.name
+    except Exception:
+        before_str = None
+
+    degraded = False
+    degraded_idx = 0
+    step_output: Any = None
+
+    def _finish(
+        status: str,
+        reason: ReasonCode,
+        error: str = "",
+        out_val: Any = None,
+    ) -> StepEvidence:
+        try:
+            page.screenshot(path=str(after_path))
+            after_str: str | None = after_path.name
+        except Exception:
+            after_str = None
+        excerpt = _capture_snapshot_excerpt(page, secrets)
+        dur = int((time.monotonic() - t0) * 1000)
+        return StepEvidence(
+            step_id=step.id,
+            action=step.action,
+            status=status,
+            reason=reason,
+            duration_ms=dur,
+            screenshot_before=before_str,
+            screenshot_after=after_str,
+            snapshot_excerpt=excerpt,
+            locator_degraded=degraded,
+            degraded_index=degraded_idx,
+            error=sanitize_error(error, secrets) if error else "",
+            output=out_val,
+        )
+
+    try:
+        if step.confirm == "human" and step.action not in {"click", "read_table"}:
+            if stop_before_confirm:
+                return _finish("stopped_before_confirm", ReasonCode.OK)
+            if confirm_hook is None:
+                return _finish(
+                    "human_needed",
+                    ReasonCode.HUMAN_NEEDED,
+                    f"step '{step.id}' requires human confirmation (confirm:human) "
+                    "but no confirm_hook was provided",
+                )
+            if not confirm_hook(step.id, step.intent, "confirm:human"):
+                return _finish(
+                    "blocked",
+                    ReasonCode.DANGER_BLOCKED,
+                    f"human rejected confirmation for step '{step.id}'",
+                )
+
+        if step.action == "goto":
+            if not step.url:
+                return _finish("failed", ReasonCode.INVALID_FLOW, "goto step missing url")
+            target_url, _ = _resolve_value(
+                step.url, inputs=inputs, step_outputs=step_outputs, creds=creds
+            )
+            if not _is_site_allowed(target_url, flow.sites):
+                return _finish(
+                    "blocked", ReasonCode.SITE_BLOCKED, f"site not in allowlist: {target_url}"
+                )
+            page.goto(target_url, wait_until="domcontentloaded", timeout=step_timeout)
+            if not _is_site_allowed(page.url, flow.sites):
+                return _finish(
+                    "blocked", ReasonCode.SITE_BLOCKED, f"redirected outside allowlist: {page.url}"
+                )
+
+        elif step.action == "login":
+            # If a valid encrypted storageState was loaded and expect already holds, skip re-login.
+            skip_login = False
+            if has_loaded_state and step.url:
+                check_url, _ = _resolve_value(
+                    step.url, inputs=inputs, step_outputs=step_outputs, creds=creds
+                )
+                if not _is_site_allowed(check_url, flow.sites):
+                    return _finish(
+                        "blocked", ReasonCode.SITE_BLOCKED, f"site not in allowlist: {check_url}"
+                    )
+                # Check if session cookie already exists in context
+                if context.cookies():
+                    skip_login = True
+
+            if not skip_login:
+                if step.url:
+                    login_url, _ = _resolve_value(
+                        step.url, inputs=inputs, step_outputs=step_outputs, creds=creds
+                    )
+                    if not _is_site_allowed(login_url, flow.sites):
+                        return _finish(
+                            "blocked",
+                            ReasonCode.SITE_BLOCKED,
+                            f"site not in allowlist: {login_url}",
+                        )
+                    page.goto(login_url, wait_until="domcontentloaded", timeout=step_timeout)
+
+                hitl = detect_human_needed(
+                    page,
+                    extra_selectors=flow.hitl_selectors,
+                    extra_keywords=flow.hitl_keywords,
+                )
+                if hitl is not None:
+                    if human_continue_hook is not None:
+                        human_continue_hook(page, hitl.kind)
+                    else:
+                        return _finish(
+                            "human_needed",
+                            ReasonCode.HUMAN_NEEDED,
+                            f"human action required ({hitl.kind}): {hitl.detail}",
+                        )
+                else:
+                    if step.username_target and step.username is not None:
+                        u_loc, idx = _resolve_locator(page, step.username_target)
+                        if u_loc is None:
+                            return _finish(
+                                "failed", ReasonCode.PAGE_CHANGED, "login username field not found"
+                            )
+                        if idx > 0:
+                            degraded, degraded_idx = True, idx
+                        u_val, _ = _resolve_value(
+                            step.username, inputs=inputs, step_outputs=step_outputs, creds=creds
+                        )
+                        u_loc.fill(u_val, timeout=step_timeout)
+
+                    if step.password_target and step.password is not None:
+                        p_loc, idx = _resolve_locator(page, step.password_target)
+                        if p_loc is None:
+                            return _finish(
+                                "failed", ReasonCode.PAGE_CHANGED, "login password field not found"
+                            )
+                        if idx > 0:
+                            degraded, degraded_idx = True, idx
+                        p_val, _ = _resolve_value(
+                            step.password, inputs=inputs, step_outputs=step_outputs, creds=creds
+                        )
+                        p_loc.fill(p_val, timeout=step_timeout)
+
+                    if step.submit_target:
+                        s_loc, idx = _resolve_locator(page, step.submit_target)
+                        if s_loc is None:
+                            return _finish(
+                                "failed", ReasonCode.PAGE_CHANGED, "login submit button not found"
+                            )
+                        if idx > 0:
+                            degraded, degraded_idx = True, idx
+                        s_loc.click(timeout=step_timeout)
+                        page.wait_for_load_state("domcontentloaded", timeout=step_timeout)
+
+                    # Re-check HITL after submitting login (e.g. redirected to 2FA/CAPTCHA)
+                    post_hitl = detect_human_needed(
+                        page,
+                        extra_selectors=flow.hitl_selectors,
+                        extra_keywords=flow.hitl_keywords,
+                    )
+                    if post_hitl is not None:
+                        if human_continue_hook is not None:
+                            human_continue_hook(page, post_hitl.kind)
+                        else:
+                            return _finish(
+                                "human_needed",
+                                ReasonCode.HUMAN_NEEDED,
+                                f"human action required ({post_hitl.kind}): {post_hitl.detail}",
+                            )
+
+                if vault is not None:
+                    ts = now_fn() if now_fn is not None else time.time()
+                    vault.save(dict(context.storage_state()), now=ts)
+
+        elif step.action == "click":
+            loc, idx = _resolve_locator(page, step.target)
+            if loc is None:
+                return _finish("failed", ReasonCode.PAGE_CHANGED, "click target not found")
+            if idx > 0:
+                degraded, degraded_idx = True, idx
+            # R1: readonly danger-word hard block BEFORE clicking
+            if flow.level == "readonly":
+                hit = _check_danger_element(loc, step.target, flow.danger_keywords)
+                if hit is not None:
+                    return _finish(
+                        "blocked",
+                        ReasonCode.DANGER_BLOCKED,
+                        f"readonly flow blocked danger click matching '{hit}'",
+                    )
+            else:
+                # M3: write flow confirm:human or runtime danger click requires human confirmation
+                hit = _check_danger_element(loc, step.target, flow.danger_keywords)
+                if step.confirm == "human" or hit is not None:
+                    if stop_before_confirm:
+                        return _finish("stopped_before_confirm", ReasonCode.OK)
+                    reason_kw = hit or "confirm:human"
+                    if confirm_hook is None:
+                        return _finish(
+                            "human_needed",
+                            ReasonCode.HUMAN_NEEDED,
+                            f"step '{step.id}' requires human confirmation ({reason_kw}) "
+                            "but no confirm_hook was provided",
+                        )
+                    if not confirm_hook(step.id, step.intent, reason_kw):
+                        return _finish(
+                            "blocked",
+                            ReasonCode.DANGER_BLOCKED,
+                            f"human rejected confirmation for step '{step.id}' ({reason_kw})",
+                        )
+            try:
+                loc.click(timeout=min(step_timeout, 2500))
+            except Exception as exc:
+                return _finish(
+                    "failed", ReasonCode.PAGE_CHANGED, f"click blocked or intercepted: {exc}"
+                )
+            if not _is_site_allowed(page.url, flow.sites):
+                return _finish(
+                    "blocked", ReasonCode.SITE_BLOCKED, f"navigation outside allowlist: {page.url}"
+                )
+
+        elif step.action == "fill":
+            loc, idx = _resolve_locator(page, step.target)
+            if loc is None:
+                return _finish("failed", ReasonCode.PAGE_CHANGED, "fill target not found")
+            if idx > 0:
+                degraded, degraded_idx = True, idx
+            val, _ = _resolve_value(
+                step.value or "", inputs=inputs, step_outputs=step_outputs, creds=creds
+            )
+            loc.fill(val, timeout=step_timeout)
+
+        elif step.action == "select":
+            loc, idx = _resolve_locator(page, step.target)
+            if loc is None:
+                return _finish("failed", ReasonCode.PAGE_CHANGED, "select target not found")
+            if idx > 0:
+                degraded, degraded_idx = True, idx
+            val, _ = _resolve_value(
+                step.value or "", inputs=inputs, step_outputs=step_outputs, creds=creds
+            )
+            loc.select_option(val, timeout=step_timeout)
+
+        elif step.action == "check":
+            loc, idx = _resolve_locator(page, step.target)
+            if loc is None:
+                return _finish("failed", ReasonCode.PAGE_CHANGED, "checkbox target not found")
+            if idx > 0:
+                degraded, degraded_idx = True, idx
+            loc.check(timeout=step_timeout)
+
+        elif step.action == "press":
+            loc, idx = _resolve_locator(page, step.target)
+            if loc is None:
+                return _finish("failed", ReasonCode.PAGE_CHANGED, "press target not found")
+            if idx > 0:
+                degraded, degraded_idx = True, idx
+            loc.press(step.value or "Enter", timeout=step_timeout)
+
+        elif step.action == "wait_for":
+            if step.target:
+                loc, idx = _resolve_locator(page, step.target)
+                if loc is None:
+                    deadline = time.monotonic() + (step_timeout / 1000.0)
+                    while time.monotonic() < deadline and loc is None:
+                        time.sleep(0.05)
+                        loc, idx = _resolve_locator(page, step.target)
+                if loc is None:
+                    return _finish("failed", ReasonCode.TIMEOUT, "wait_for target timed out")
+                if idx > 0:
+                    degraded, degraded_idx = True, idx
+
+        elif step.action == "read_text":
+            loc, idx = _resolve_locator(page, step.target)
+            if loc is None:
+                return _finish("failed", ReasonCode.PAGE_CHANGED, "read_text target not found")
+            if idx > 0:
+                degraded, degraded_idx = True, idx
+            step_output = scrub_secrets(str(loc.inner_text(timeout=step_timeout)).strip(), secrets)
+
+        elif step.action == "read_table":
+            all_rows: list[dict[str, str]] = []
+            for page_idx in range(step.max_pages):
+                loc, idx = _resolve_locator(page, step.target)
+                if loc is None:
+                    return _finish("failed", ReasonCode.PAGE_CHANGED, "read_table target not found")
+                if idx > 0:
+                    degraded, degraded_idx = True, idx
+                all_rows.extend(_read_table_rows(page, loc))
+                if page_idx + 1 >= step.max_pages or not step.next_target:
+                    break
+                next_loc, _ = _resolve_locator(page, step.next_target)
+                if next_loc is None:
+                    break
+                # M4: read_table pagination button must pass the same danger-element guard
+                next_hit = _check_danger_element(next_loc, step.next_target, flow.danger_keywords)
+                if next_hit is not None:
+                    if flow.level == "readonly":
+                        return _finish(
+                            "blocked",
+                            ReasonCode.DANGER_BLOCKED,
+                            f"readonly flow blocked danger read_table next ('{next_hit}')",
+                        )
+                    if stop_before_confirm:
+                        return _finish("stopped_before_confirm", ReasonCode.OK)
+                    if confirm_hook is None:
+                        return _finish(
+                            "human_needed",
+                            ReasonCode.HUMAN_NEEDED,
+                            f"read_table next '{step.id}' requires human confirmation ({next_hit}) "
+                            "but no confirm_hook was provided",
+                        )
+                    if not confirm_hook(step.id, step.intent, next_hit):
+                        return _finish(
+                            "blocked",
+                            ReasonCode.DANGER_BLOCKED,
+                            f"human rejected confirmation for read_table next '{step.id}'",
+                        )
+                try:
+                    next_loc.click(timeout=min(step_timeout, 2500))
+                except Exception as exc:
+                    return _finish(
+                        "failed", ReasonCode.PAGE_CHANGED, f"next page click blocked: {exc}"
+                    )
+                page.wait_for_load_state("domcontentloaded", timeout=step_timeout)
+                if not _is_site_allowed(page.url, flow.sites):
+                    return _finish(
+                        "blocked",
+                        ReasonCode.SITE_BLOCKED,
+                        f"read_table pagination navigated outside allowlist: {page.url}",
+                    )
+            step_output = all_rows
+
+        elif step.action == "download":
+            loc, idx = _resolve_locator(page, step.target)
+            if loc is None:
+                # Wait briefly for async download link to appear
+                deadline = time.monotonic() + (step_timeout / 1000.0)
+                while time.monotonic() < deadline and loc is None:
+                    time.sleep(0.05)
+                    loc, idx = _resolve_locator(page, step.target)
+            if loc is None:
+                return _finish("failed", ReasonCode.PAGE_CHANGED, "download target not found")
+            if idx > 0:
+                degraded, degraded_idx = True, idx
+            with page.expect_download(timeout=step_timeout) as dl_info:
+                loc.click(timeout=step_timeout)
+            dl = dl_info.value
+            dest = dl_dir / dl.suggested_filename
+            dl.save_as(str(dest))
+            sha256 = hashlib.sha256(dest.read_bytes()).hexdigest()
+            step_output = {"filename": dest.name, "sha256": sha256, "size": dest.stat().st_size}
+
+        elif step.action == "assert":
+            if step.expect is None:
+                return _finish("failed", ReasonCode.INVALID_FLOW, "assert step missing expect")
+
+        else:
+            return _finish("failed", ReasonCode.INVALID_FLOW, f"unsupported action: {step.action}")
+
+        if step.expect is not None:
+            exp_err = _check_expect(page, step.expect, step_timeout)
+            if exp_err is not None:
+                return _finish("failed", ReasonCode.EXPECT_FAILED, exp_err)
+
+        return _finish("passed", ReasonCode.OK, out_val=step_output)
+
+    except CredentialError as exc:
+        return _finish("failed", ReasonCode.CREDENTIAL_ERROR, str(exc))
+    except Exception as exc:
+        return _finish("failed", ReasonCode.PAGE_CHANGED, str(exc))

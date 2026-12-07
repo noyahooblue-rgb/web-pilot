@@ -1,0 +1,550 @@
+"""YAML flow file schema, validation, danger-word checking, and flow diff (W-02)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import jsonschema
+import yaml
+
+# R1: default danger keywords (may be appended to, NEVER removed).
+DEFAULT_DANGER_KEYWORDS: tuple[str, ...] = (
+    "提交",
+    "删除",
+    "审批",
+    "发布",
+    "确认",
+    "执行",
+    "保存",
+    "Submit",
+    "Delete",
+    "Approve",
+    "Publish",
+    "Confirm",
+    "Run",
+    "Save",
+)
+
+VALID_ACTIONS: tuple[str, ...] = (
+    "goto",
+    "click",
+    "fill",
+    "select",
+    "check",
+    "press",
+    "wait_for",
+    "read_text",
+    "read_table",
+    "download",
+    "assert",
+    "login",
+)
+
+FLOW_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["name", "version", "level", "sites", "steps"],
+    "additionalProperties": False,
+    "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "version": {"type": "integer", "minimum": 1},
+        "level": {"type": "string", "enum": ["readonly", "write"]},
+        "sites": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "inputs": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+        },
+        "outputs": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+        },
+        "login": {"type": ["string", "null"]},
+        "extra_danger_keywords": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+        "hitl_selectors": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+        "hitl_keywords": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+        "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["id", "intent", "action"],
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "intent": {"type": "string", "minLength": 1},
+                    "action": {"type": "string", "enum": list(VALID_ACTIONS)},
+                    "url": {"type": "string"},
+                    "target": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["strategy"],
+                            "additionalProperties": False,
+                            "properties": {
+                                "strategy": {
+                                    "type": "string",
+                                    "enum": ["role", "label", "text", "test_id", "css"],
+                                },
+                                "role": {"type": "string"},
+                                "name": {"type": "string"},
+                                "value": {"type": "string"},
+                                "exact": {"type": "boolean"},
+                            },
+                        },
+                    },
+                    "value": {"type": "string"},
+                    "username_target": {"type": "array"},
+                    "password_target": {"type": "array"},
+                    "submit_target": {"type": "array"},
+                    "username": {"type": "string"},
+                    "password": {"type": "string"},
+                    "expect": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "url_contains": {"type": "string"},
+                            "text_contains": {"type": "string"},
+                            "visible": {"type": "array"},
+                            "hidden": {"type": "array"},
+                        },
+                    },
+                    "next": {"type": "array"},
+                    "max_pages": {"type": "integer", "minimum": 1},
+                    "confirm": {"type": "string", "enum": ["human", "none"]},
+                    "retries": {"type": "integer", "minimum": 0},
+                    "timeout_ms": {"type": "integer", "minimum": 100},
+                    "output_key": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+_VAR_REF_RE = re.compile(r"\{([a-zA-Z0-9_.-]+)\}")
+_CRED_REF_RE = re.compile(r"^\{cred:[A-Za-z0-9_.-]+\}$")
+_PASSWORD_HINT_RE = re.compile(r"(?:password|passwd|口令|密码|secret|token)", re.IGNORECASE)
+
+
+class FlowValidationError(ValueError):
+    """Raised when a flow YAML fails schema or semantic validation."""
+
+    def __init__(self, message: str, *, step_id: str | None = None) -> None:
+        self.step_id = step_id
+        prefix = f"[step={step_id}] " if step_id else ""
+        super().__init__(f"{prefix}{message}")
+
+
+@dataclass(frozen=True)
+class LocatorCandidate:
+    strategy: str  # role | label | text | test_id | css
+    role: str = ""
+    name: str = ""
+    value: str = ""
+    exact: bool = False
+
+    def display_text(self) -> str:
+        return " ".join(p for p in (self.name, self.value) if p).strip()
+
+
+@dataclass(frozen=True)
+class StepExpect:
+    url_contains: str | None = None
+    text_contains: str | None = None
+    visible: tuple[LocatorCandidate, ...] = ()
+    hidden: tuple[LocatorCandidate, ...] = ()
+
+
+@dataclass(frozen=True)
+class FlowStep:
+    id: str
+    intent: str
+    action: str
+    url: str | None = None
+    target: tuple[LocatorCandidate, ...] = ()
+    value: str | None = None
+    username_target: tuple[LocatorCandidate, ...] = ()
+    password_target: tuple[LocatorCandidate, ...] = ()
+    submit_target: tuple[LocatorCandidate, ...] = ()
+    username: str | None = None
+    password: str | None = None
+    expect: StepExpect | None = None
+    next_target: tuple[LocatorCandidate, ...] = ()
+    max_pages: int = 1
+    confirm: str = "none"
+    retries: int = 0
+    timeout_ms: int | None = None
+    output_key: str | None = None
+
+
+@dataclass(frozen=True)
+class FlowDefinition:
+    name: str
+    version: int
+    level: str  # readonly | write
+    sites: tuple[str, ...]
+    inputs: dict[str, str] = field(default_factory=dict)
+    outputs: dict[str, str] = field(default_factory=dict)
+    login: str | None = None
+    extra_danger_keywords: tuple[str, ...] = ()
+    hitl_selectors: tuple[str, ...] = ()
+    hitl_keywords: tuple[str, ...] = ()
+    steps: tuple[FlowStep, ...] = ()
+
+    @property
+    def danger_keywords(self) -> tuple[str, ...]:
+        """Always includes all DEFAULT_DANGER_KEYWORDS plus any extra configured words."""
+        merged = list(DEFAULT_DANGER_KEYWORDS)
+        for kw in self.extra_danger_keywords:
+            if kw not in merged:
+                merged.append(kw)
+        return tuple(merged)
+
+
+def matches_danger_keyword(
+    text: str, keywords: tuple[str, ...] = DEFAULT_DANGER_KEYWORDS
+) -> str | None:
+    """Return the matched danger keyword if text hits the danger list, else None."""
+    if not text:
+        return None
+    low = text.strip().lower()
+    for kw in keywords:
+        if kw.lower() in low:
+            return kw
+    return None
+
+
+def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCandidate, ...]:
+    if not raw:
+        return ()
+    if not isinstance(raw, list):
+        raise FlowValidationError(
+            f"{field_name} must be a list of locator candidates", step_id=step_id
+        )
+    out: list[LocatorCandidate] = []
+    for item in raw:
+        if not isinstance(item, dict) or "strategy" not in item:
+            raise FlowValidationError(f"invalid locator entry in {field_name}", step_id=step_id)
+        out.append(
+            LocatorCandidate(
+                strategy=str(item["strategy"]),
+                role=str(item.get("role", "")),
+                name=str(item.get("name", "")),
+                value=str(item.get("value", "")),
+                exact=bool(item.get("exact", False)),
+            )
+        )
+    return tuple(out)
+
+
+def _validate_var_refs(
+    text: str,
+    *,
+    step_id: str,
+    defined_inputs: set[str],
+    prior_steps: set[str],
+) -> None:
+    for match in _VAR_REF_RE.finditer(text):
+        expr = match.group(1)
+        if expr.startswith("cred:"):
+            cred_key = expr[5:]
+            if not cred_key:
+                raise FlowValidationError("empty credential reference", step_id=step_id)
+            continue
+        if expr.startswith("input."):
+            key = expr[6:]
+            if key not in defined_inputs:
+                raise FlowValidationError(f"undefined input variable: {expr}", step_id=step_id)
+            continue
+        if expr.startswith("steps."):
+            parts = expr.split(".")
+            if len(parts) < 3 or parts[2] != "out":
+                raise FlowValidationError(f"invalid step output reference: {expr}", step_id=step_id)
+            ref_step = parts[1]
+            if ref_step not in prior_steps:
+                raise FlowValidationError(
+                    f"step output reference points to unknown or future step: {expr}",
+                    step_id=step_id,
+                )
+            continue
+        raise FlowValidationError(f"unknown variable reference syntax: {{{expr}}}", step_id=step_id)
+
+
+def validate_flow_data(data: Any) -> FlowDefinition:
+    """Validate raw parsed YAML data against schema and semantic rules (W-02)."""
+    if not isinstance(data, dict):
+        raise FlowValidationError("flow document must be a YAML mapping")
+
+    validator = jsonschema.Draft202012Validator(FLOW_JSON_SCHEMA)
+    errors = sorted(validator.iter_errors(data), key=lambda e: list(e.path))
+    if errors:
+        err = errors[0]
+        step_id: str | None = None
+        path_parts = list(err.path)
+        if len(path_parts) >= 2 and path_parts[0] == "steps" and isinstance(path_parts[1], int):
+            steps_raw = data.get("steps")
+            if isinstance(steps_raw, list) and path_parts[1] < len(steps_raw):
+                cand = steps_raw[path_parts[1]]
+                if isinstance(cand, dict) and isinstance(cand.get("id"), str):
+                    step_id = cand["id"]
+        raise FlowValidationError(f"schema error: {err.message}", step_id=step_id)
+
+    sites = tuple(s.strip() for s in data["sites"] if isinstance(s, str) and s.strip())
+    if not sites:
+        raise FlowValidationError("sites allowlist must not be empty")
+
+    level = str(data["level"])
+    inputs = {str(k): str(v) for k, v in (data.get("inputs") or {}).items()}
+    outputs = {str(k): str(v) for k, v in (data.get("outputs") or {}).items()}
+    extra_danger = tuple(str(x) for x in (data.get("extra_danger_keywords") or []))
+    danger_words = tuple(list(DEFAULT_DANGER_KEYWORDS) + list(extra_danger))
+
+    defined_inputs = set(inputs.keys())
+    seen_ids: set[str] = set()
+    parsed_steps: list[FlowStep] = []
+
+    for raw_step in data["steps"]:
+        sid = str(raw_step["id"])
+        if sid in seen_ids:
+            raise FlowValidationError(f"duplicate step id: {sid}", step_id=sid)
+
+        action = str(raw_step["action"])
+        confirm = str(raw_step.get("confirm", "none"))
+        target = _parse_locators(raw_step.get("target"), sid, "target")
+        u_target = _parse_locators(raw_step.get("username_target"), sid, "username_target")
+        p_target = _parse_locators(raw_step.get("password_target"), sid, "password_target")
+        s_target = _parse_locators(raw_step.get("submit_target"), sid, "submit_target")
+        n_target = _parse_locators(raw_step.get("next"), sid, "next")
+
+        # R1: readonly flows MUST NOT contain confirm:human write steps
+        if level == "readonly" and confirm == "human":
+            raise FlowValidationError(
+                "readonly flow cannot contain confirm:human write step",
+                step_id=sid,
+            )
+
+        # R4: login password MUST be a {cred:...} reference, never plaintext
+        raw_pw = raw_step.get("password")
+        if action == "login":
+            if raw_pw is not None and not _CRED_REF_RE.match(str(raw_pw)):
+                raise FlowValidationError(
+                    "login password must use {cred:...} reference, never plaintext",
+                    step_id=sid,
+                )
+            raw_user = raw_step.get("username")
+            if raw_user is not None:
+                _validate_var_refs(
+                    str(raw_user),
+                    step_id=sid,
+                    defined_inputs=defined_inputs,
+                    prior_steps=seen_ids,
+                )
+
+        # R4: fill into password-like targets MUST use {cred:...} reference
+        val = raw_step.get("value")
+        if val is not None:
+            val_str = str(val)
+            if action == "fill":
+                target_desc = " ".join(c.display_text() for c in target)
+                if _PASSWORD_HINT_RE.search(target_desc) and not _CRED_REF_RE.match(val_str):
+                    raise FlowValidationError(
+                        "password field fill must use {cred:...} reference, never plaintext",
+                        step_id=sid,
+                    )
+            _validate_var_refs(
+                val_str,
+                step_id=sid,
+                defined_inputs=defined_inputs,
+                prior_steps=seen_ids,
+            )
+
+        url = raw_step.get("url")
+        if url is not None:
+            _validate_var_refs(
+                str(url),
+                step_id=sid,
+                defined_inputs=defined_inputs,
+                prior_steps=seen_ids,
+            )
+
+        exp_raw = raw_step.get("expect")
+        expect: StepExpect | None = None
+        if isinstance(exp_raw, dict):
+            expect = StepExpect(
+                url_contains=exp_raw.get("url_contains"),
+                text_contains=exp_raw.get("text_contains"),
+                visible=_parse_locators(exp_raw.get("visible"), sid, "expect.visible"),
+                hidden=_parse_locators(exp_raw.get("hidden"), sid, "expect.hidden"),
+            )
+
+        # R1 static guard: reject readonly clicks whose target explicitly names a danger keyword
+        if level == "readonly" and action == "click":
+            for cand in target:
+                hit = matches_danger_keyword(cand.display_text(), danger_words)
+                if hit is not None:
+                    raise FlowValidationError(
+                        f"readonly flow forbids clicking danger keyword '{hit}'",
+                        step_id=sid,
+                    )
+
+        # M3 static guard: write flow danger clicks MUST declare confirm: human
+        if level == "write" and action == "click" and confirm != "human":
+            for cand in target:
+                hit = matches_danger_keyword(cand.display_text(), danger_words)
+                if hit is not None:
+                    raise FlowValidationError(
+                        f"write flow danger click matching '{hit}' requires confirm: human",
+                        step_id=sid,
+                    )
+
+        # M4 static guard: read_table pagination next button must also obey danger keyword rules
+        if action == "read_table" and n_target:
+            for cand in n_target:
+                hit = matches_danger_keyword(cand.display_text(), danger_words)
+                if hit is not None:
+                    if level == "readonly":
+                        raise FlowValidationError(
+                            f"readonly flow read_table next forbids danger keyword '{hit}'",
+                            step_id=sid,
+                        )
+                    if confirm != "human":
+                        raise FlowValidationError(
+                            f"write flow read_table danger next '{hit}' requires confirm: human",
+                            step_id=sid,
+                        )
+
+        parsed_steps.append(
+            FlowStep(
+                id=sid,
+                intent=str(raw_step["intent"]),
+                action=action,
+                url=str(url) if url is not None else None,
+                target=target,
+                value=str(val) if val is not None else None,
+                username_target=u_target,
+                password_target=p_target,
+                submit_target=s_target,
+                username=str(raw_step["username"])
+                if raw_step.get("username") is not None
+                else None,
+                password=str(raw_pw) if raw_pw is not None else None,
+                expect=expect,
+                next_target=n_target,
+                max_pages=int(raw_step.get("max_pages", 1)),
+                confirm=confirm,
+                retries=int(raw_step.get("retries", 0)),
+                timeout_ms=int(raw_step["timeout_ms"]) if raw_step.get("timeout_ms") else None,
+                output_key=str(raw_step["output_key"]) if raw_step.get("output_key") else None,
+            )
+        )
+        seen_ids.add(sid)
+
+    # Validate top-level output mappings reference valid step outputs
+    for out_name, out_expr in outputs.items():
+        _validate_var_refs(
+            out_expr,
+            step_id=f"outputs.{out_name}",
+            defined_inputs=defined_inputs,
+            prior_steps=seen_ids,
+        )
+
+    return FlowDefinition(
+        name=str(data["name"]),
+        version=int(data["version"]),
+        level=level,
+        sites=sites,
+        inputs=inputs,
+        outputs=outputs,
+        login=str(data["login"]) if data.get("login") else None,
+        extra_danger_keywords=extra_danger,
+        hitl_selectors=tuple(str(x) for x in (data.get("hitl_selectors") or [])),
+        hitl_keywords=tuple(str(x) for x in (data.get("hitl_keywords") or [])),
+        steps=tuple(parsed_steps),
+    )
+
+
+def load_flow(path: Path | str) -> FlowDefinition:
+    """Load and validate a YAML flow file from disk."""
+    p = Path(path)
+    raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+    return validate_flow_data(raw)
+
+
+@dataclass(frozen=True)
+class StepChange:
+    step_id: str
+    kind: str  # added | removed | modified
+    changed_fields: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FlowDiff:
+    old_version: int
+    new_version: int
+    changes: tuple[StepChange, ...]
+
+    @property
+    def added(self) -> list[StepChange]:
+        return [c for c in self.changes if c.kind == "added"]
+
+    @property
+    def removed(self) -> list[StepChange]:
+        return [c for c in self.changes if c.kind == "removed"]
+
+    @property
+    def modified(self) -> list[StepChange]:
+        return [c for c in self.changes if c.kind == "modified"]
+
+
+def diff_flows(old_flow: FlowDefinition, new_flow: FlowDefinition) -> FlowDiff:
+    """Compute step-by-step differences between two flow versions (W-02)."""
+    old_map = {s.id: s for s in old_flow.steps}
+    new_map = {s.id: s for s in new_flow.steps}
+    changes: list[StepChange] = []
+
+    for s in old_flow.steps:
+        if s.id not in new_map:
+            changes.append(StepChange(step_id=s.id, kind="removed"))
+
+    for s in new_flow.steps:
+        if s.id not in old_map:
+            changes.append(StepChange(step_id=s.id, kind="added"))
+            continue
+        prev = old_map[s.id]
+        if prev != s:
+            diff_fields = tuple(
+                fld
+                for fld in (
+                    "intent",
+                    "action",
+                    "url",
+                    "target",
+                    "value",
+                    "expect",
+                    "next_target",
+                    "max_pages",
+                    "confirm",
+                )
+                if getattr(prev, fld) != getattr(s, fld)
+            )
+            changes.append(StepChange(step_id=s.id, kind="modified", changed_fields=diff_fields))
+
+    return FlowDiff(
+        old_version=old_flow.version,
+        new_version=new_flow.version,
+        changes=tuple(changes),
+    )
