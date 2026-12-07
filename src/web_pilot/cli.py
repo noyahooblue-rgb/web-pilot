@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,9 @@ from web_pilot.healer import accept_proposal, heal_flow
 from web_pilot.llm import ModelConfig, ModelNotConfiguredError, OpenAICompatClient
 from web_pilot.recorder import record_flow
 from web_pilot.sanitize import sanitize_error
-from web_pilot.workbench import save_run_record
+from web_pilot.workbench import save_run_record, validate_workbench_host
+
+ConfirmHook = Callable[[str, str, str], bool]
 
 
 def _parse_kv_pairs(items: list[str] | None) -> dict[str, str]:
@@ -48,7 +51,7 @@ def _build_model_config(args: argparse.Namespace) -> ModelConfig | None:
     )
 
 
-def _cmd_record(args: argparse.Namespace) -> int:
+def _cmd_record(args: argparse.Namespace, *, confirm_hook: ConfirmHook | None = None) -> int:
     model_cfg = _build_model_config(args)
     creds = _load_creds(args.creds)
     inputs = _parse_kv_pairs(args.input)
@@ -70,6 +73,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         max_model_calls=args.max_model_calls,
         headless=not args.headed,
+        confirm_hook=confirm_hook,
     )
     payload: dict[str, Any] = {
         "status": res.status,
@@ -82,11 +86,10 @@ def _cmd_record(args: argparse.Namespace) -> int:
     return 0 if res.status in {"saved", "passed"} else 1
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
+def _cmd_run(args: argparse.Namespace, *, confirm_hook: ConfirmHook | None = None) -> int:
     flow = load_flow(Path(args.flow))
     creds = _load_creds(args.creds)
     inputs = _parse_kv_pairs(args.input)
-    confirm_hook = (lambda _sid, _intent, _kw: True) if args.auto_confirm else None
     res = run(
         flow,
         inputs,
@@ -117,7 +120,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if res.status == "passed" else 1
 
 
-def _cmd_heal(args: argparse.Namespace) -> int:
+def _cmd_heal(args: argparse.Namespace, *, confirm_hook: ConfirmHook | None = None) -> int:
+    _ = confirm_hook
     model_cfg = _build_model_config(args)
     creds = _load_creds(args.creds)
     inputs = _parse_kv_pairs(args.input)
@@ -148,7 +152,8 @@ def _cmd_heal(args: argparse.Namespace) -> int:
     return 0 if res.status in {"proposal_ready", "no_heal_needed", "feature_removed"} else 1
 
 
-def _cmd_diff(args: argparse.Namespace) -> int:
+def _cmd_diff(args: argparse.Namespace, *, confirm_hook: ConfirmHook | None = None) -> int:
+    _ = confirm_hook
     old_flow = load_flow(Path(args.old_flow))
     new_flow = load_flow(Path(args.new_flow))
     d = diff_flows(old_flow, new_flow)
@@ -161,7 +166,8 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_accept(args: argparse.Namespace) -> int:
+def _cmd_accept(args: argparse.Namespace, *, confirm_hook: ConfirmHook | None = None) -> int:
+    _ = confirm_hook
     new_flow, backup_path = accept_proposal(
         Path(args.proposal),
         Path(args.flow),
@@ -177,10 +183,9 @@ def _cmd_accept(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_chain(args: argparse.Namespace) -> int:
+def _cmd_chain(args: argparse.Namespace, *, confirm_hook: ConfirmHook | None = None) -> int:
     creds = _load_creds(args.creds)
     inputs = _parse_kv_pairs(args.input)
-    confirm_hook = (lambda _sid, _intent, _kw: True) if args.auto_confirm else None
     res = run_chain(
         Path(args.chain),
         inputs=inputs,
@@ -201,7 +206,9 @@ def _cmd_chain(args: argparse.Namespace) -> int:
     return 0 if res.status == "passed" else 1
 
 
-def _cmd_workbench(args: argparse.Namespace) -> int:
+def _cmd_workbench(args: argparse.Namespace, *, confirm_hook: ConfirmHook | None = None) -> int:
+    _ = confirm_hook
+    host = validate_workbench_host(args.host)
     import uvicorn
 
     from web_pilot.workbench import create_workbench_app
@@ -212,7 +219,7 @@ def _cmd_workbench(args: argparse.Namespace) -> int:
         proposals_dir=Path(args.proposals_dir),
         evidence_dir=Path(args.evidence_dir) if args.evidence_dir else None,
     )
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=host, port=args.port)
     return 0
 
 
@@ -248,7 +255,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--input", action="append")
     p_run.add_argument("--creds")
     p_run.add_argument("--storage-state")
-    p_run.add_argument("--auto-confirm", action="store_true")
     p_run.add_argument("--save-run-dir")
     p_run.add_argument("--run-id")
     p_run.add_argument("--headed", action="store_true")
@@ -285,7 +291,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_chain.add_argument("--workdir", required=True)
     p_chain.add_argument("--input", action="append")
     p_chain.add_argument("--creds")
-    p_chain.add_argument("--auto-confirm", action="store_true")
     p_chain.add_argument("--headed", action="store_true")
     p_chain.set_defaults(func=_cmd_chain)
 
@@ -301,12 +306,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    confirm_hook: ConfirmHook | None = None,
+) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         fn = args.func
-        return int(fn(args))
+        return int(fn(args, confirm_hook=confirm_hook))
     except ModelNotConfiguredError as exc:
         print(json.dumps({"error": sanitize_error(str(exc))}, ensure_ascii=False), file=sys.stderr)
         return 2

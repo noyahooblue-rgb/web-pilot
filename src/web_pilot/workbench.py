@@ -1,15 +1,18 @@
 """Optional Apple-style server-side rendered FastAPI workbench for web-pilot (W-08, R7).
 
-Design rules (R7):
-- Apple-inspired layout with clean typography and generous spacing
-- Strictly warm porcelain/sand + sapphire/emerald/amber/crimson palette (no neutral gray)
+Design & security rules:
+- Apple-inspired layout, warm porcelain/sand + sapphire/emerald/amber/crimson palette (no gray)
 - Chinese UI, mobile-readable at 390px viewport width
+- Loopback-only host binding (127.0.0.1, localhost, ::1)
+- CSRF token + same-origin Origin/Referer check on all POST write endpoints
 """
 
 from __future__ import annotations
 
+import hmac
 import html
 import json
+import secrets as py_secrets
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,6 +25,26 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from web_pilot.engine import RunResult
 from web_pilot.flow import FlowDefinition, load_flow
 from web_pilot.healer import HealProposal, accept_proposal, load_proposal, reject_proposal
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True iff host is strictly a loopback address."""
+    cleaned = host.strip().lower().strip("[]")
+    return cleaned in _LOOPBACK_HOSTS
+
+
+def validate_workbench_host(host: str) -> str:
+    """Reject any non-loopback bind host (M2 security guard)."""
+    cleaned = host.strip()
+    if not is_loopback_host(cleaned):
+        raise ValueError(
+            f"workbench refuses to bind non-loopback host '{cleaned}'; "
+            "only 127.0.0.1, localhost, or ::1 are allowed"
+        )
+    return cleaned
+
 
 _BASE_CSS = """
 :root {
@@ -262,7 +285,7 @@ def _badge_for_status(status: str) -> str:
     s = status.lower()
     if s in {"passed", "accepted", "readonly", "resumed"}:
         return "badge-ok"
-    if s in {"human_needed"}:
+    if s in {"human_needed", "human_marked"}:
         return "badge-hitl"
     if s in {"pending", "write"}:
         return "badge-warn"
@@ -275,7 +298,8 @@ def _status_label(status: str) -> str:
         "failed": "失败",
         "blocked": "已拦截",
         "human_needed": "需人工介入",
-        "resumed": "已继续",
+        "resumed": "已恢复继续",
+        "human_marked": "已标记（仅标记，需重新运行）",
         "pending": "待采纳",
         "accepted": "已采纳",
         "rejected": "已驳回",
@@ -372,7 +396,7 @@ def create_workbench_app(
     evidence_dir: Path | str | None = None,
     on_human_continue: Callable[[str], None] | None = None,
 ) -> FastAPI:
-    """Create the FastAPI SSR workbench application (W-08)."""
+    """Create the FastAPI SSR workbench application (W-08) with CSRF + Origin enforcement."""
     cfg = WorkbenchConfig(
         flows_dir=Path(flows_dir),
         runs_dir=Path(runs_dir),
@@ -385,7 +409,31 @@ def create_workbench_app(
     cfg.proposals_dir.mkdir(parents=True, exist_ok=True)
     cfg.evidence_dir.mkdir(parents=True, exist_ok=True)
 
+    csrf_token = py_secrets.token_urlsafe(32)
     app = FastAPI(title="web-pilot 工作台", docs_url=None, redoc_url=None)
+    app.state.csrf_token = csrf_token
+
+    async def _verify_write_request(request: Request) -> dict[str, list[str]]:
+        """Enforce same-origin Origin/Referer header AND valid CSRF token on all POST routes."""
+        expected_netloc = request.url.netloc.lower()
+        origin = request.headers.get("origin")
+        referer = request.headers.get("referer")
+        source_url = origin or referer
+        if not source_url:
+            raise HTTPException(status_code=403, detail="missing Origin or Referer header")
+        parsed = urllib.parse.urlsplit(source_url)
+        if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != expected_netloc:
+            raise HTTPException(status_code=403, detail="cross-origin write request rejected")
+
+        raw_body = (await request.body()).decode("utf-8", errors="replace")
+        form_data = urllib.parse.parse_qs(raw_body)
+        provided = (
+            (form_data.get("csrf_token") or [""])[0]
+            or request.headers.get("x-csrf-token", "")
+        )
+        if not provided or not hmac.compare_digest(provided, csrf_token):
+            raise HTTPException(status_code=403, detail="invalid or missing CSRF token")
+        return form_data
 
     def _list_flows() -> list[tuple[Path, FlowDefinition]]:
         items: list[tuple[Path, FlowDefinition]] = []
@@ -520,7 +568,7 @@ def create_workbench_app(
         body = (
             "<h1>流程工作台</h1>"
             '<p class="subtitle">确定性回放、人工介入续跑与自愈提案人工审阅'
-            '（全部数据均为本地脱敏记录）</p>'
+            "（全部数据均为本地脱敏记录）</p>"
             f'<h2 id="flows">流程列表（{len(flows)}）</h2>{flows_html}'
             f'<h2 id="runs">最近运行（{len(runs)}）</h2>{runs_html}'
             f'<h2 id="proposals">自愈提案（{len(proposals)}）</h2>{props_html}'
@@ -534,16 +582,35 @@ def create_workbench_app(
         rc = str(rec.get("reason", ""))
         banner = ""
         if st == "human_needed":
+            if cfg.on_human_continue is not None:
+                hint = "请在可见浏览器中完成扫码/验证码/二次验证后，点击右侧按钮立即恢复执行。"
+                btn_label = "继续"
+            else:
+                hint = (
+                    "当前未连接活跃运行进程：点击右侧按钮仅标记已人工处理，"
+                    "仅标记，需重新运行流程以继续执行。"
+                )
+                btn_label = "仅标记已处理（需重新运行）"
             banner = (
                 '<div class="banner-hitl">'
                 "<div>"
                 "<strong>需要人工介入（HUMAN_NEEDED）</strong>"
-                '<p class="meta" style="margin:4px 0 0">'
-                "请在可见浏览器中完成扫码/验证码/二次验证后，点击右侧按钮继续执行。</p>"
+                f'<p class="meta" style="margin:4px 0 0">{_esc(hint)}</p>'
                 "</div>"
                 f'<form method="post" action="/runs/{_esc(run_id)}/continue">'
-                '<button class="btn btn-primary" type="submit">继续</button>'
+                f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
+                f'<button class="btn btn-primary" type="submit">{_esc(btn_label)}</button>'
                 "</form>"
+                "</div>"
+            )
+        elif st == "human_marked":
+            banner = (
+                '<div class="banner-hitl">'
+                "<div>"
+                "<strong>已标记人工处理（仅标记，需重新运行）</strong>"
+                '<p class="meta" style="margin:4px 0 0">'
+                "当前运行记录未关联活跃进程，请重新运行流程以继续。</p>"
+                "</div>"
                 "</div>"
             )
 
@@ -595,7 +662,7 @@ def create_workbench_app(
             )
 
         body = (
-            f'<p class="meta"><a href="/">← 返回流程列表</a></p>'
+            '<p class="meta"><a href="/">← 返回流程列表</a></p>'
             f'<h1>运行时间线：{_esc(rec.get("flow_name", run_id))}</h1>'
             f'<p class="subtitle">运行编号：{_esc(run_id)} · 状态：{_esc(_status_label(st))} '
             f"({_esc(rc)}) · 模型调用：{int(rec.get('model_calls', 0))} 次</p>"
@@ -605,14 +672,21 @@ def create_workbench_app(
         return HTMLResponse(_render_page(f"运行 {run_id}", body))
 
     @app.post("/runs/{run_id}/continue")
-    def run_continue(run_id: str) -> RedirectResponse:
+    async def run_continue(run_id: str, request: Request) -> RedirectResponse:
+        await _verify_write_request(request)
         p, rec = _load_run(run_id)
         rec["human_continued"] = True
-        if rec.get("status") == "human_needed":
-            rec["status"] = "resumed"
-        p.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
         if cfg.on_human_continue is not None:
+            if rec.get("status") == "human_needed":
+                rec["status"] = "resumed"
+            rec["resume_mode"] = "live_callback"
+            p.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
             cfg.on_human_continue(run_id)
+        else:
+            if rec.get("status") == "human_needed":
+                rec["status"] = "human_marked"
+            rec["resume_mode"] = "mark_only"
+            p.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
         return RedirectResponse(url=f"/runs/{run_id}", status_code=303)
 
     @app.get("/proposals/{proposal_id}", response_class=HTMLResponse)
@@ -656,9 +730,11 @@ def create_workbench_app(
             action_html = (
                 '<div class="actions">'
                 f'<form method="post" action="/proposals/{_esc(proposal_id)}/accept">'
+                f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
                 '<button class="btn btn-primary" type="submit">采纳提案（版本号 +1）</button>'
                 "</form>"
                 f'<form method="post" action="/proposals/{_esc(proposal_id)}/reject">'
+                f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
                 '<input type="hidden" name="reason" value="人工驳回">'
                 '<button class="btn btn-danger" type="submit">驳回提案</button>'
                 "</form>"
@@ -691,7 +767,8 @@ def create_workbench_app(
         return HTMLResponse(_render_page(f"提案 {proposal_id}", body))
 
     @app.post("/proposals/{proposal_id}/accept")
-    def proposal_accept(proposal_id: str) -> RedirectResponse:
+    async def proposal_accept(proposal_id: str, request: Request) -> RedirectResponse:
+        await _verify_write_request(request)
         pp, prop = _load_proposal_by_id(proposal_id)
         flow_path = _find_flow_path(prop.flow_name)
         if flow_path is None:
@@ -704,10 +781,9 @@ def create_workbench_app(
 
     @app.post("/proposals/{proposal_id}/reject")
     async def proposal_reject(proposal_id: str, request: Request) -> RedirectResponse:
+        form_data = await _verify_write_request(request)
         pp, _prop = _load_proposal_by_id(proposal_id)
-        raw_body = (await request.body()).decode("utf-8", errors="replace")
-        parsed = urllib.parse.parse_qs(raw_body)
-        reason = (parsed.get("reason") or [request.query_params.get("reason", "")])[0]
+        reason = (form_data.get("reason") or [request.query_params.get("reason", "")])[0]
         try:
             reject_proposal(pp, reason=reason)
         except Exception as exc:
