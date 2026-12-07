@@ -5,23 +5,33 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "web-pilot"
 version = "0.1.0"
-description = "Deterministic browser replay, credential vault, and AI-assisted flow recording component."
+description = "Deterministic browser replay, credential vault, AI-assisted flow recording, self-healing, CLI and workbench."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "playwright>=1.45.0",
     "PyYAML>=6.0",
     "jsonschema>=4.20.0",
-    "cryptography>=38.0.0",
+    "cryptography>=38.0",
 ]
 
 [project.optional-dependencies]
+workbench = [
+    "fastapi>=0.92.0",
+    "uvicorn>=0.17.6",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6.0",
     "mypy>=1.11.0",
     "types-PyYAML>=6.0",
+    "fastapi>=0.92.0",
+    "uvicorn>=0.17.6",
+    "httpx>=0.23.0",
 ]
+
+[project.scripts]
+web-pilot = "web_pilot.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -42,7 +52,7 @@ no_implicit_optional = true
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["jsonschema.*", "playwright.*", "cryptography.*"]
+module = ["jsonschema.*", "playwright.*", "cryptography.*", "uvicorn.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
