@@ -69,7 +69,10 @@ def _overlay_html(state: _SiteState) -> str:
         "<div id='blocking-overlay' data-testid='blocking-overlay' "
         "style='position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:9999;"
         "display:flex;align-items:center;justify-content:center;color:#fff'>"
-        "<div><h2>系统维护公告遮罩</h2><p>请先确认公告后再操作</p></div>"
+        "<div><h2>系统维护公告遮罩</h2><p>请先确认公告后再操作</p>"
+        "<button type='button' id='btn-close-overlay' "
+        "onclick=\"document.getElementById('blocking-overlay').remove()\">"
+        "关闭公告</button></div>"
         "</div>"
     )
 
