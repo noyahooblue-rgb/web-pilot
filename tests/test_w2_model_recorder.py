@@ -65,15 +65,28 @@ def test_unconfigured_model_raises_for_record_while_replay_still_works(tmp_path:
     assert res.model_calls == 0
 
 
-def test_openai_client_sends_only_to_configured_url_and_scrubs_canary_tokens_and_audits() -> None:
+def test_openai_client_sends_only_to_configured_url_and_scrubs_canary_tokens_and_audits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     canary_tok = "ghp_" + "CanaryToken9876543210ABC"
     canary_pw = "Canary-" + "ModelReq-" + "Secret42"
+    canary_key = "Key-" + "ReprHidden-" + "9012"
     script = [make_tool_turn("finish", {"outputs": {}})]
 
+    # S7: even with unreachable HTTP(S)_PROXY set, client connects directly to configured URL
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
     with FakeModelServer(script) as fake:
-        client = OpenAICompatClient(
-            ModelConfig(base_url=fake.base_url, model="demo-v41", thinking_locate=False)
+        cfg = ModelConfig(
+            base_url=fake.base_url,
+            model="demo-v41",
+            api_key=canary_key,
+            thinking_locate=False,
         )
+        # S3: api_key must not appear in repr(ModelConfig)
+        assert canary_key not in repr(cfg)
+        client = OpenAICompatClient(cfg)
         resp = client.chat(
             mode="record",
             step_id="step_01",
@@ -208,13 +221,24 @@ def test_record_write_form_flow_with_fake_model_and_replay_three_times_consisten
         assert confirm_calls[0][2] == "执行"
         calls_after_record = fake.call_count
         assert calls_after_record == len(script)
+        # M6: verify_replay must NOT double-execute the write POST without human confirmation
+        posts_after_record = [
+            e for e in site.access_log if e[0] == "POST" and e[1] == "/api/execute"
+        ]
+        assert len(posts_after_record) == 1
 
-        # Reload saved YAML and replay 3 times with ZERO additional model calls
+        # Reload saved YAML and replay 3 times with explicit human confirmation & ZERO model calls
         reloaded = load_flow(out_yaml)
         replay_results = [
-            run(reloaded, sample_inputs, None, tmp_path / f"replay_{i}") for i in range(3)
+            run(reloaded, sample_inputs, None, tmp_path / f"replay_{i}", confirm_hook=_approve)
+            for i in range(3)
         ]
         assert fake.call_count == calls_after_record
+        assert len(confirm_calls) == 4
+        posts_after_replays = [
+            e for e in site.access_log if e[0] == "POST" and e[1] == "/api/execute"
+        ]
+        assert len(posts_after_replays) == 4
 
     hashes = []
     for idx, res in enumerate(replay_results):
@@ -296,3 +320,175 @@ def test_record_readonly_blocks_model_clicking_execute_with_zero_write_requests(
         assert "该流程只读" in rec.error
         write_reqs = [e for e in site.access_log if e[0] in ("POST", "PUT", "PATCH", "DELETE")]
         assert write_reqs == []
+
+
+def test_m4_recorder_readonly_read_table_next_danger_blocked_zero_writes(tmp_path: Path) -> None:
+    # On /list-danger: [1] is #items-table, [2] is #btn-fake-next ("执行").
+    script = [
+        make_tool_turn(
+            "read_table",
+            {
+                "ref_id": 1,
+                "next_ref_id": 2,
+                "max_pages": 3,
+                "intent": "读取表格并翻页",
+            },
+        ),
+        make_tool_turn("finish", {"outputs": {}}),
+    ]
+    with FictionalTestSite() as site, FakeModelServer(script) as fake:
+        client = OpenAICompatClient(ModelConfig(base_url=fake.base_url, model="fake-v41"))
+        rec = record_flow(
+            "只读列表页",
+            flow_name="ro-danger-next",
+            start_url_expr="{input.base_url}/list-danger",
+            sites=["127.0.0.1"],
+            level="readonly",
+            inputs_schema={"base_url": "string"},
+            sample_inputs={"base_url": site.base_url},
+            workdir=tmp_path / "m4_rec",
+            model_client=client,
+        )
+        assert rec.status == "blocked"
+        assert rec.reason == ReasonCode.DANGER_BLOCKED
+        write_reqs = [e for e in site.access_log if e[0] in ("POST", "PUT", "PATCH", "DELETE")]
+        assert write_reqs == []
+
+
+def test_m5_recorder_write_danger_click_without_confirm_hook_stops_zero_writes(
+    tmp_path: Path,
+) -> None:
+    # Write mode with confirm_hook=None MUST stop (fail-closed) before clicking "执行" (ref_id=8)
+    script = [make_tool_turn("click", {"ref_id": 8, "intent": "点击执行"})]
+    with FictionalTestSite() as site, FakeModelServer(script) as fake:
+        client = OpenAICompatClient(ModelConfig(base_url=fake.base_url, model="fake-v41"))
+        rec = record_flow(
+            "写模式表单执行",
+            flow_name="write-no-hook",
+            start_url_expr="{input.base_url}/form",
+            sites=["127.0.0.1"],
+            level="write",
+            inputs_schema={"base_url": "string"},
+            sample_inputs={"base_url": site.base_url},
+            workdir=tmp_path / "m5_rec",
+            model_client=client,
+            confirm_hook=None,
+        )
+        assert rec.status == "human_needed"
+        assert rec.reason == ReasonCode.HUMAN_NEEDED
+        write_reqs = [e for e in site.access_log if e[0] in ("POST", "PUT", "PATCH", "DELETE")]
+        assert write_reqs == []
+
+
+def test_m7_recorder_blocks_out_of_allowlist_navigation_after_click(tmp_path: Path) -> None:
+    # Start on allowed site (127.0.0.1), click link navigating to localhost (outside allowlist).
+    script = [
+        make_tool_turn("click", {"ref_id": 1, "intent": "点击站外链接"}),
+        make_tool_turn("finish", {"outputs": {}}),
+    ]
+    with FictionalTestSite() as allowed_site, FictionalTestSite() as outside_site:
+        outside_url = outside_site.base_url.replace("127.0.0.1", "localhost") + "/list?page=1"
+        with FakeModelServer(script) as fake:
+            client = OpenAICompatClient(ModelConfig(base_url=fake.base_url, model="fake-v41"))
+            rec = record_flow(
+                "检查站内链接",
+                flow_name="m7-allowlist",
+                start_url_expr="{input.base_url}/external-link?to={input.ext_url}",
+                sites=["127.0.0.1"],
+                level="readonly",
+                inputs_schema={"base_url": "string", "ext_url": "string"},
+                sample_inputs={"base_url": allowed_site.base_url, "ext_url": outside_url},
+                workdir=tmp_path / "m7_rec",
+                model_client=client,
+            )
+            assert rec.status == "blocked"
+            assert rec.reason == ReasonCode.SITE_BLOCKED
+            # Model must NOT be called a second time with the out-of-allowlist page snapshot
+            assert fake.call_count == 1
+
+
+def test_m8_screenshot_disabled_by_default_and_s5_thinking_omitted_when_unset(
+    tmp_path: Path,
+) -> None:
+    png = tmp_path / "sample.png"
+    png.write_bytes(bytes.fromhex("89504e470d0a1a0a") + b"0" * 32)
+    script = [
+        make_tool_turn("finish", {"outputs": {}}),
+        make_tool_turn("finish", {"outputs": {}}),
+    ]
+    with FakeModelServer(script) as fake:
+        # Default config: send_screenshot=False, thinking_locate=None
+        default_client = OpenAICompatClient(ModelConfig(base_url=fake.base_url, model="demo-v41"))
+        default_client.chat(
+            mode="record",
+            step_id="s1",
+            messages=[{"role": "user", "content": "hello"}],
+            image_path=png,
+        )
+        req0 = fake.requests_log[0]
+        assert "image_url" not in json.dumps(req0)
+        assert "thinking" not in req0
+
+        # Opt-in send_screenshot=True + explicit thinking_locate=True
+        img_client = OpenAICompatClient(
+            ModelConfig(
+                base_url=fake.base_url,
+                model="demo-v41",
+                send_screenshot=True,
+                thinking_locate=True,
+            )
+        )
+        img_client.chat(
+            mode="record",
+            step_id="s2",
+            messages=[{"role": "user", "content": "hello"}],
+            image_path=png,
+        )
+        req1 = fake.requests_log[1]
+        assert "image_url" in json.dumps(req1)
+        assert req1.get("thinking") == {"type": "enabled"}
+
+
+def test_s6_recorder_malformed_args_returns_failed_and_blocks_cred_in_non_login_field(
+    tmp_path: Path,
+) -> None:
+    # 1. Missing ref_id should return status='failed' instead of raising KeyError
+    bad_arg_script = [make_tool_turn("click", {"intent": "缺少ref_id"})]
+    with FictionalTestSite() as site, FakeModelServer(bad_arg_script) as fake:
+        client = OpenAICompatClient(ModelConfig(base_url=fake.base_url, model="fake-v41"))
+        rec = record_flow(
+            "坏参数测试",
+            flow_name="s6-bad-args",
+            start_url_expr="{input.base_url}/form",
+            sites=["127.0.0.1"],
+            level="readonly",
+            inputs_schema={"base_url": "string"},
+            sample_inputs={"base_url": site.base_url},
+            workdir=tmp_path / "s6_args",
+            model_client=client,
+        )
+        assert rec.status == "failed"
+        assert rec.reason == ReasonCode.INVALID_FLOW
+
+    # 2. Filling {cred:...} into a non-login field (#env_name, ref_id=1) MUST be blocked
+    cred_script = [
+        make_tool_turn(
+            "fill",
+            {"ref_id": 1, "value_expr": "{cred:demo.password}", "intent": "把口令填入环境名"},
+        )
+    ]
+    with FictionalTestSite() as site, FakeModelServer(cred_script) as fake:
+        client = OpenAICompatClient(ModelConfig(base_url=fake.base_url, model="fake-v41"))
+        rec2 = record_flow(
+            "凭据误填测试",
+            flow_name="s6-cred-field",
+            start_url_expr="{input.base_url}/form",
+            sites=["127.0.0.1"],
+            level="write",
+            inputs_schema={"base_url": "string"},
+            sample_inputs={"base_url": site.base_url},
+            workdir=tmp_path / "s6_cred",
+            model_client=client,
+        )
+        assert rec2.status == "blocked"
+        assert rec2.reason == ReasonCode.CREDENTIAL_ERROR

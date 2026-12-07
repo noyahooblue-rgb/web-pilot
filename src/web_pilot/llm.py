@@ -27,10 +27,12 @@ class ModelCallError(RuntimeError):
 class ModelConfig:
     base_url: str
     model: str
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     max_tokens: int = 1024
-    thinking_locate: bool = False
-    thinking_heal: bool = True
+    thinking_locate: bool | None = None
+    thinking_heal: bool | None = None
+    send_screenshot: bool = False
+    use_system_proxy: bool = False
     max_snapshot_chars: int = 6000
     timeout_seconds: float = 30.0
 
@@ -102,7 +104,13 @@ class OpenAICompatClient:
             if isinstance(cleaned, dict):
                 scrubbed_messages.append(cleaned)
 
-        if image_path is not None and image_path.exists() and scrubbed_messages:
+        # M8: screenshots are opt-in via ModelConfig.send_screenshot (default False)
+        if (
+            self.config.send_screenshot
+            and image_path is not None
+            and image_path.exists()
+            and scrubbed_messages
+        ):
             b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
             last = dict(scrubbed_messages[-1])
             text_part = str(last.get("content", ""))
@@ -121,8 +129,10 @@ class OpenAICompatClient:
             "model": self.config.model,
             "messages": scrubbed_messages,
             "max_tokens": max_tokens if max_tokens is not None else self.config.max_tokens,
-            "thinking": {"type": "enabled" if use_thinking else "disabled"},
         }
+        # S5: only send thinking field when explicitly configured
+        if use_thinking is not None:
+            payload["thinking"] = {"type": "enabled" if use_thinking else "disabled"}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -137,10 +147,11 @@ class OpenAICompatClient:
 
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(endpoint, data=body_bytes, headers=headers, method="POST")
+        # S5/S7: bypass system proxy by default (always bypass for loopback)
         opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if _is_loopback_url(endpoint)
-            else urllib.request.build_opener()
+            urllib.request.build_opener()
+            if (self.config.use_system_proxy and not _is_loopback_url(endpoint))
+            else urllib.request.build_opener(urllib.request.ProxyHandler({}))
         )
 
         t0 = time.monotonic()

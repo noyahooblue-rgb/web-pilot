@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import re
 import threading
-import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +13,14 @@ import yaml
 from playwright.sync_api import Page, sync_playwright
 
 from web_pilot.credentials import CredentialProvider, collect_secrets
-from web_pilot.engine import ReasonCode, RunResult, _launch_chromium, run
+from web_pilot.engine import (
+    ReasonCode,
+    RunResult,
+    _check_danger_element,
+    _is_site_allowed,
+    _launch_chromium,
+    run,
+)
 from web_pilot.flow import (
     DEFAULT_DANGER_KEYWORDS,
     FlowDefinition,
@@ -166,15 +173,38 @@ class RecordResult:
     error: str = ""
 
 
-def _is_host_allowed(url: str, sites: tuple[str, ...]) -> bool:
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    if not host:
-        return False
-    for allowed in sites:
-        a = allowed.lower().strip()
-        if host == a or host.endswith("." + a):
+_CRED_ALLOWED_FIELD_RE = re.compile(
+    r"(?:password|passwd|pwd|口令|密码|user|username|account|login|账号|用户名)",
+    re.IGNORECASE,
+)
+
+
+def _parse_int_arg(args: dict[str, Any], key: str) -> tuple[int | None, str | None]:
+    raw = args.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None, f"missing or invalid integer argument: {key}"
+    try:
+        return int(raw), None
+    except (TypeError, ValueError):
+        return None, f"invalid integer argument: {key}"
+
+
+def _parse_str_arg(args: dict[str, Any], key: str) -> tuple[str | None, str | None]:
+    raw = args.get(key)
+    if raw is None or not str(raw).strip():
+        return None, f"missing required string argument: {key}"
+    return str(raw), None
+
+
+def _is_cred_allowed_element(el: InteractiveElement, loc: Any) -> bool:
+    try:
+        itype = str(loc.get_attribute("type", timeout=500) or "").lower()
+        if itype == "password":
             return True
-    return False
+    except Exception:
+        pass
+    haystack = " ".join([el.name, *(c.display_text() for c in el.candidates)])
+    return bool(_CRED_ALLOWED_FIELD_RE.search(haystack))
 
 
 def _candidates_to_dicts(cands: tuple[LocatorCandidate, ...]) -> list[dict[str, Any]]:
@@ -266,7 +296,7 @@ def record_flow(
     for k, v in sample_inputs.items():
         resolved_start_url = resolved_start_url.replace(f"{{input.{k}}}", str(v))
 
-    if not _is_host_allowed(resolved_start_url, sites_tuple):
+    if not _is_site_allowed(resolved_start_url, sites_tuple):
         return RecordResult(
             status="blocked",
             reason=ReasonCode.SITE_BLOCKED,
@@ -291,6 +321,14 @@ def record_flow(
             context = browser.new_context(accept_downloads=True)
             page = context.new_page()
             page.goto(resolved_start_url, wait_until="domcontentloaded", timeout=10000)
+            if not _is_site_allowed(page.url, sites_tuple):
+                return RecordResult(
+                    status="blocked",
+                    reason=ReasonCode.SITE_BLOCKED,
+                    step_screenshots=screenshots,
+                    model_calls=model_calls,
+                    error=f"start page redirected outside allowlist: {page.url}",
+                )
 
             for step_idx in range(2, max_steps + 2):
                 if stop_event is not None and stop_event.is_set():
@@ -313,6 +351,16 @@ def record_flow(
                             error=f"human intervention required ({hitl.kind})",
                         )
                     human_continue_hook(page, hitl.kind)
+
+                # M7: always verify current page URL is inside sites allowlist before snapshotting
+                if not _is_site_allowed(page.url, sites_tuple):
+                    return RecordResult(
+                        status="blocked",
+                        reason=ReasonCode.SITE_BLOCKED,
+                        step_screenshots=screenshots,
+                        model_calls=model_calls,
+                        error=f"current page outside allowlist: {page.url}",
+                    )
 
                 if model_calls >= max_model_calls:
                     return RecordResult(
@@ -352,7 +400,7 @@ def record_flow(
                         {"role": "user", "content": prompt_text},
                     ],
                     tools=RECORDER_TOOLS,
-                    image_path=som_path,
+                    image_path=som_path if model_client.config.send_screenshot else None,
                     secrets=secrets,
                 )
                 model_calls += 1
@@ -371,7 +419,15 @@ def record_flow(
                 intent = scrub_secrets(str(args.get("intent") or tc.name), secrets)
 
                 if tc.name == "click":
-                    ref_id = int(args["ref_id"])
+                    ref_id, arg_err = _parse_int_arg(args, "ref_id")
+                    if arg_err is not None or ref_id is None:
+                        return RecordResult(
+                            status="failed",
+                            reason=ReasonCode.INVALID_FLOW,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=arg_err or "invalid ref_id",
+                        )
                     el = snap.get_element(ref_id)
                     if el is None:
                         return RecordResult(
@@ -387,23 +443,6 @@ def record_flow(
                             hit_kw = matches_danger_keyword(c.display_text(), danger_keywords)
                             if hit_kw is not None:
                                 break
-                    if hit_kw is not None:
-                        if level == "readonly":
-                            return RecordResult(
-                                status="blocked",
-                                reason=ReasonCode.DANGER_BLOCKED,
-                                step_screenshots=screenshots,
-                                model_calls=model_calls,
-                                error=f"该流程只读，已拦截危险动作（命中词：{hit_kw}）",
-                            )
-                        if confirm_hook is not None and not confirm_hook(step_id, intent, hit_kw):
-                            return RecordResult(
-                                status="stopped",
-                                reason=ReasonCode.DANGER_BLOCKED,
-                                step_screenshots=screenshots,
-                                model_calls=model_calls,
-                                error="human rejected write confirmation",
-                            )
                     loc = _find_live_locator(page, el)
                     if loc is None:
                         return RecordResult(
@@ -413,8 +452,48 @@ def record_flow(
                             model_calls=model_calls,
                             error=f"cannot locate element ref_id={ref_id}",
                         )
+                    if hit_kw is None:
+                        hit_kw = _check_danger_element(loc, el.candidates, danger_keywords)
+                    if hit_kw is not None:
+                        if level == "readonly":
+                            return RecordResult(
+                                status="blocked",
+                                reason=ReasonCode.DANGER_BLOCKED,
+                                step_screenshots=screenshots,
+                                model_calls=model_calls,
+                                error=f"该流程只读，已拦截危险动作（命中词：{hit_kw}）",
+                            )
+                        # M5: write-mode danger click MUST stop when confirm_hook is None
+                        if confirm_hook is None:
+                            return RecordResult(
+                                status="human_needed",
+                                reason=ReasonCode.HUMAN_NEEDED,
+                                step_screenshots=screenshots,
+                                model_calls=model_calls,
+                                error=(
+                                    f"写模式危险点击（命中词：{hit_kw}）需要人工确认，"
+                                    "未提供 confirm_hook 已停下"
+                                ),
+                            )
+                        if not confirm_hook(step_id, intent, hit_kw):
+                            return RecordResult(
+                                status="stopped",
+                                reason=ReasonCode.DANGER_BLOCKED,
+                                step_screenshots=screenshots,
+                                model_calls=model_calls,
+                                error="human rejected write confirmation",
+                            )
                     loc.click(timeout=5000)
                     page.wait_for_load_state("domcontentloaded", timeout=5000)
+                    # M7: re-verify page.url immediately after click
+                    if not _is_site_allowed(page.url, sites_tuple):
+                        return RecordResult(
+                            status="blocked",
+                            reason=ReasonCode.SITE_BLOCKED,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=f"click navigated outside allowlist: {page.url}",
+                        )
                     step_dict: dict[str, Any] = {
                         "id": step_id,
                         "intent": intent,
@@ -428,8 +507,16 @@ def record_flow(
                     steps_draft.append(step_dict)
 
                 elif tc.name == "fill":
-                    ref_id = int(args["ref_id"])
-                    val_expr = str(args["value_expr"])
+                    ref_id, arg_err = _parse_int_arg(args, "ref_id")
+                    val_expr, val_err = _parse_str_arg(args, "value_expr")
+                    if arg_err or val_err or ref_id is None or val_expr is None:
+                        return RecordResult(
+                            status="failed",
+                            reason=ReasonCode.INVALID_FLOW,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=arg_err or val_err or "invalid fill arguments",
+                        )
                     el = snap.get_element(ref_id)
                     if el is None:
                         return RecordResult(
@@ -448,8 +535,25 @@ def record_flow(
                             model_calls=model_calls,
                             error=f"cannot locate fill element ref_id={ref_id}",
                         )
+                    # S6: {cred:...} may only be filled into password or login account fields
+                    if "{cred:" in val_expr and not _is_cred_allowed_element(el, loc):
+                        return RecordResult(
+                            status="blocked",
+                            reason=ReasonCode.CREDENTIAL_ERROR,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error="凭据引用 {cred:...} 仅允许填入密码框或登录账号框",
+                        )
                     live_val = _resolve_value_for_live_exec(val_expr, sample_inputs, creds)
                     loc.fill(live_val, timeout=5000)
+                    if not _is_site_allowed(page.url, sites_tuple):
+                        return RecordResult(
+                            status="blocked",
+                            reason=ReasonCode.SITE_BLOCKED,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=f"fill navigated outside allowlist: {page.url}",
+                        )
                     steps_draft.append(
                         {
                             "id": step_id,
@@ -461,8 +565,16 @@ def record_flow(
                     )
 
                 elif tc.name == "select":
-                    ref_id = int(args["ref_id"])
-                    val = str(args["value"])
+                    ref_id, arg_err = _parse_int_arg(args, "ref_id")
+                    val, val_err = _parse_str_arg(args, "value")
+                    if arg_err or val_err or ref_id is None or val is None:
+                        return RecordResult(
+                            status="failed",
+                            reason=ReasonCode.INVALID_FLOW,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=arg_err or val_err or "invalid select arguments",
+                        )
                     el = snap.get_element(ref_id)
                     if el is None:
                         return RecordResult(
@@ -482,6 +594,14 @@ def record_flow(
                             error=f"cannot locate select ref_id={ref_id}",
                         )
                     loc.select_option(val, timeout=5000)
+                    if not _is_site_allowed(page.url, sites_tuple):
+                        return RecordResult(
+                            status="blocked",
+                            reason=ReasonCode.SITE_BLOCKED,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=f"select navigated outside allowlist: {page.url}",
+                        )
                     steps_draft.append(
                         {
                             "id": step_id,
@@ -493,7 +613,15 @@ def record_flow(
                     )
 
                 elif tc.name == "check":
-                    ref_id = int(args["ref_id"])
+                    ref_id, arg_err = _parse_int_arg(args, "ref_id")
+                    if arg_err or ref_id is None:
+                        return RecordResult(
+                            status="failed",
+                            reason=ReasonCode.INVALID_FLOW,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=arg_err or "invalid check ref_id",
+                        )
                     el = snap.get_element(ref_id)
                     if el is None:
                         return RecordResult(
@@ -513,6 +641,14 @@ def record_flow(
                             error=f"cannot locate checkbox ref_id={ref_id}",
                         )
                     loc.check(timeout=5000)
+                    if not _is_site_allowed(page.url, sites_tuple):
+                        return RecordResult(
+                            status="blocked",
+                            reason=ReasonCode.SITE_BLOCKED,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=f"check navigated outside allowlist: {page.url}",
+                        )
                     steps_draft.append(
                         {
                             "id": step_id,
@@ -523,7 +659,15 @@ def record_flow(
                     )
 
                 elif tc.name == "read_table":
-                    ref_id = int(args["ref_id"])
+                    ref_id, arg_err = _parse_int_arg(args, "ref_id")
+                    if arg_err or ref_id is None:
+                        return RecordResult(
+                            status="failed",
+                            reason=ReasonCode.INVALID_FLOW,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=arg_err or "invalid read_table ref_id",
+                        )
                     el = snap.get_element(ref_id)
                     if el is None:
                         return RecordResult(
@@ -533,21 +677,103 @@ def record_flow(
                             model_calls=model_calls,
                             error=f"unknown table ref_id={ref_id}",
                         )
+                    max_p = 5
+                    if args.get("max_pages") is not None:
+                        parsed_mp, mp_err = _parse_int_arg(args, "max_pages")
+                        if mp_err or parsed_mp is None:
+                            return RecordResult(
+                                status="failed",
+                                reason=ReasonCode.INVALID_FLOW,
+                                step_screenshots=screenshots,
+                                model_calls=model_calls,
+                                error=mp_err or "invalid max_pages",
+                            )
+                        max_p = parsed_mp
                     step_dict = {
                         "id": step_id,
                         "intent": intent,
                         "action": "read_table",
                         "target": _candidates_to_dicts(el.candidates),
-                        "max_pages": int(args.get("max_pages", 5)),
+                        "max_pages": max_p,
                     }
                     if args.get("next_ref_id") is not None:
-                        next_el = snap.get_element(int(args["next_ref_id"]))
-                        if next_el is not None:
-                            step_dict["next"] = _candidates_to_dicts(next_el.candidates)
+                        next_ref_id, n_err = _parse_int_arg(args, "next_ref_id")
+                        if n_err or next_ref_id is None:
+                            return RecordResult(
+                                status="failed",
+                                reason=ReasonCode.INVALID_FLOW,
+                                step_screenshots=screenshots,
+                                model_calls=model_calls,
+                                error=n_err or "invalid next_ref_id",
+                            )
+                        next_el = snap.get_element(next_ref_id)
+                        if next_el is None:
+                            return RecordResult(
+                                status="failed",
+                                reason=ReasonCode.PAGE_CHANGED,
+                                step_screenshots=screenshots,
+                                model_calls=model_calls,
+                                error=f"unknown next_ref_id={next_ref_id}",
+                            )
+                        # M4: check read_table pagination next button against danger keywords
+                        next_hit = matches_danger_keyword(next_el.name, danger_keywords)
+                        if next_hit is None:
+                            for nc in next_el.candidates:
+                                next_hit = matches_danger_keyword(
+                                    nc.display_text(), danger_keywords
+                                )
+                                if next_hit is not None:
+                                    break
+                        next_loc = _find_live_locator(page, next_el)
+                        if next_hit is None and next_loc is not None:
+                            next_hit = _check_danger_element(
+                                next_loc, next_el.candidates, danger_keywords
+                            )
+                        if next_hit is not None:
+                            if level == "readonly":
+                                return RecordResult(
+                                    status="blocked",
+                                    reason=ReasonCode.DANGER_BLOCKED,
+                                    step_screenshots=screenshots,
+                                    model_calls=model_calls,
+                                    error=(
+                                        "该流程只读，已拦截危险翻页动作"
+                                        f"（命中词：{next_hit}）"
+                                    ),
+                                )
+                            if confirm_hook is None:
+                                return RecordResult(
+                                    status="human_needed",
+                                    reason=ReasonCode.HUMAN_NEEDED,
+                                    step_screenshots=screenshots,
+                                    model_calls=model_calls,
+                                    error=(
+                                        f"写模式危险翻页（命中词：{next_hit}）需要人工确认，"
+                                        "未提供 confirm_hook 已停下"
+                                    ),
+                                )
+                            if not confirm_hook(step_id, intent, next_hit):
+                                return RecordResult(
+                                    status="stopped",
+                                    reason=ReasonCode.DANGER_BLOCKED,
+                                    step_screenshots=screenshots,
+                                    model_calls=model_calls,
+                                    error="human rejected write pagination confirmation",
+                                )
+                            step_dict["confirm"] = "human"
+                        step_dict["next"] = _candidates_to_dicts(next_el.candidates)
                     steps_draft.append(step_dict)
 
                 elif tc.name == "wait_for":
-                    css_val = str(args["css"])
+                    css_val, css_err = _parse_str_arg(args, "css")
+                    if css_err or css_val is None:
+                        return RecordResult(
+                            status="failed",
+                            reason=ReasonCode.INVALID_FLOW,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=css_err or "missing css for wait_for",
+                        )
                     expect_text = str(args.get("expect_text") or "")
                     page.locator(css_val).first.wait_for(state="visible", timeout=5000)
                     if expect_text:
@@ -557,6 +783,14 @@ def record_flow(
                             "return txt.includes(t); }",
                             arg=[css_val, expect_text],
                             timeout=5000,
+                        )
+                    if not _is_site_allowed(page.url, sites_tuple):
+                        return RecordResult(
+                            status="blocked",
+                            reason=ReasonCode.SITE_BLOCKED,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=f"wait_for observed page outside allowlist: {page.url}",
                         )
                     w_step: dict[str, Any] = {
                         "id": step_id,
@@ -569,7 +803,15 @@ def record_flow(
                     steps_draft.append(w_step)
 
                 elif tc.name == "download":
-                    ref_id = int(args["ref_id"])
+                    ref_id, arg_err = _parse_int_arg(args, "ref_id")
+                    if arg_err or ref_id is None:
+                        return RecordResult(
+                            status="failed",
+                            reason=ReasonCode.INVALID_FLOW,
+                            step_screenshots=screenshots,
+                            model_calls=model_calls,
+                            error=arg_err or "invalid download ref_id",
+                        )
                     el = snap.get_element(ref_id)
                     if el is None:
                         return RecordResult(
@@ -612,13 +854,17 @@ def record_flow(
             error=sanitize_error(f"recorded flow failed validation: {exc}", secrets),
         )
 
-    # W-06 mandatory gate: immediately replay once with ZERO model calls; save ONLY if passed!
+    # W-06 / M6 mandatory gate: verify deterministically with ZERO model calls.
+    # For write flows containing confirm:human steps, stop cleanly before the first confirm:human
+    # step so recording never replays a write action a second time without human confirmation.
+    has_confirm_step = any(s.confirm == "human" for s in flow_def.steps)
     replay_res = run(
         flow_def,
         sample_inputs,
         creds,
         workdir / "verify_replay",
         headless=headless,
+        stop_before_confirm=(level == "write" and has_confirm_step),
     )
     if replay_res.status != "passed":
         return RecordResult(
