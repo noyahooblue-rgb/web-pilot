@@ -835,6 +835,7 @@ def heal_flow(
                 verify_dir,
                 headless=headless,
                 timeout_ms=timeout_ms,
+                context_setup_hook=_install_no_write_route_guard,
             )
             verified = v_res.status == "passed"
             v_note = (

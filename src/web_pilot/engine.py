@@ -311,6 +311,7 @@ def run(
     human_continue_hook: Callable[[Page, str], None] | None = None,
     confirm_hook: Callable[[str, str, str], bool] | None = None,
     stop_before_confirm: bool = False,
+    context_setup_hook: Callable[[BrowserContext, list[bool]], None] | None = None,
 ) -> RunResult:
     """Execute a validated FlowDefinition deterministically with zero model calls (W-03/W-04)."""
     wd = Path(workdir)
@@ -364,6 +365,8 @@ def run(
                     route.continue_()
 
             context.route("**/*", _readonly_route_guard)
+        if context_setup_hook is not None:
+            context_setup_hook(context, in_login_step)
 
         page: Page = context.new_page()
         page.set_default_timeout(timeout_ms)

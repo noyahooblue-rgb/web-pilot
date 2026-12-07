@@ -573,3 +573,84 @@ def test_heal_unconfigured_model_and_readonly_danger_block_and_reject(tmp_path: 
         rej = reject_proposal(ok_heal.proposal.proposal_path, reason="暂不采纳")
         assert rej.status == "rejected"
         assert _sha256(flow_path) == orig_sha
+
+
+def test_healer_readonly_replay_installs_no_write_route_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defense-in-depth: readonly full-replay verification in heal_flow installs no-write guard."""
+    import web_pilot.healer as healer_mod
+
+    orig_guard = healer_mod._install_no_write_route_guard
+    guard_calls: list[bool] = []
+
+    def _spy_guard(context: Any, in_login_step: list[bool]) -> None:
+        guard_calls.append(True)
+        orig_guard(context, in_login_step)
+
+    monkeypatch.setattr(healer_mod, "_install_no_write_route_guard", _spy_guard)
+
+    with FictionalTestSite() as site:
+        site.set_mutations(table_reorder=True)
+        flow_path = _write_flow_yaml(
+            tmp_path / "list_guard.yaml",
+            {
+                "name": "demo-list-guard-check",
+                "version": 1,
+                "level": "readonly",
+                "sites": ["127.0.0.1"],
+                "inputs": {"base_url": "虚构测试站点"},
+                "outputs": {"rows": "{steps.read_rows.out}"},
+                "steps": [
+                    {
+                        "id": "open_list",
+                        "intent": "打开列表页并校验首列为编号",
+                        "action": "goto",
+                        "url": "{input.base_url}/list?page=1",
+                        "expect": {
+                            "visible": [
+                                {"strategy": "css", "value": "th:first-child:has-text('编号')"}
+                            ]
+                        },
+                    },
+                    {
+                        "id": "read_rows",
+                        "intent": "读取虚构列表表格",
+                        "action": "read_table",
+                        "target": [{"strategy": "css", "value": "#items-table"}],
+                        "next": [{"strategy": "css", "value": "#btn-next-page"}],
+                        "max_pages": 3,
+                    },
+                ],
+            },
+        )
+        inputs = {"base_url": site.base_url}
+        failed = run(load_flow(flow_path), inputs, None, tmp_path / "r1")
+        assert failed.status == "failed"
+
+        turns = [
+            make_tool_turn(
+                "propose_patch",
+                {
+                    "expect": {
+                        "visible": [{"strategy": "css", "value": "th:first-child:has-text('状态')"}]
+                    },
+                    "rationale": "列表页首列变为状态",
+                },
+            )
+        ]
+        with FakeModelServer(turns) as model:
+            cfg = ModelConfig(base_url=model.base_url, model="fake-heal-v1")
+            hres = heal_flow(
+                flow_path=flow_path,
+                inputs=inputs,
+                creds=None,
+                model_config=cfg,
+                workdir=tmp_path / "heal",
+                failed_run=failed,
+            )
+
+        assert hres.status == "proposal_ready"
+        # Called at least twice: once during failure capture, once during readonly full replay.
+        assert len(guard_calls) >= 2
+        assert _count_job_writes(site) == 0
