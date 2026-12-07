@@ -197,6 +197,31 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/list-danger":
+                # Table page whose fake pagination button triggers a POST write (M4 test)
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body>"
+                    "<h1>虚构清单列表（含危险按钮）</h1>"
+                    "<table id='items-table'><thead><tr><th>编号</th><th>模块</th></tr></thead>"
+                    "<tbody><tr><td>ITEM-01</td><td>demo-core-api</td></tr></tbody></table>"
+                    "<button type='button' id='btn-fake-next' "
+                    "onclick=\"fetch('/api/jobs',{method:'POST',body:'{}'})\">执行</button>"
+                    "<button type='button' id='btn-empty-icon' "
+                    "onclick=\"fetch('/api/jobs',{method:'POST',body:'{}'})\"></button>"
+                    "</body></html>"
+                )
+                return
+
+            if path == "/external-link":
+                ext_target = qs.get("to", ["https://outside.example.invalid/landing"])[0]
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body>"
+                    "<h1>站内跳出测试页</h1>"
+                    f"<a id='ext-link' href='{ext_target}'>前往站外页面</a>"
+                    "</body></html>"
+                )
+                return
+
             if path.startswith("/detail/"):
                 item_id = path.split("/", 2)[2]
                 self._send_html(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import sys
@@ -60,17 +61,55 @@ class _DataBlob(ctypes.Structure):
     _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 
-def _dpapi_encrypt(plaintext: bytes) -> bytes:
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
+def _configure_dpapi_dlls() -> tuple[Any, Any]:
     if sys.platform != "win32":
         raise OSError("DPAPI is only available on Windows")
     windll = ctypes.windll
     crypt32 = windll.crypt32
     kernel32 = windll.kernel32
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DataBlob),
+        ctypes.c_wchar_p,
+        ctypes.POINTER(_DataBlob),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(_DataBlob),
+    ]
+    crypt32.CryptProtectData.restype = ctypes.c_int
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DataBlob),
+        ctypes.POINTER(ctypes.c_wchar_p),
+        ctypes.POINTER(_DataBlob),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(_DataBlob),
+    ]
+    crypt32.CryptUnprotectData.restype = ctypes.c_int
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    return crypt32, kernel32
+
+
+def _dpapi_encrypt(plaintext: bytes) -> bytes:
+    if sys.platform != "win32":
+        raise OSError("DPAPI is only available on Windows")
+    crypt32, kernel32 = _configure_dpapi_dlls()
     buf = ctypes.create_string_buffer(plaintext, len(plaintext))
     blob_in = _DataBlob(len(plaintext), buf)
     blob_out = _DataBlob()
     if not crypt32.CryptProtectData(
-        ctypes.byref(blob_in), "web-pilot", None, None, None, 0, ctypes.byref(blob_out)
+        ctypes.byref(blob_in),
+        "web-pilot",
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(blob_out),
     ):
         raise OSError("CryptProtectData failed")
     try:
@@ -82,20 +121,35 @@ def _dpapi_encrypt(plaintext: bytes) -> bytes:
 def _dpapi_decrypt(ciphertext: bytes) -> bytes:
     if sys.platform != "win32":
         raise OSError("DPAPI is only available on Windows")
-    windll = ctypes.windll
-    crypt32 = windll.crypt32
-    kernel32 = windll.kernel32
+    crypt32, kernel32 = _configure_dpapi_dlls()
     buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
     blob_in = _DataBlob(len(ciphertext), buf)
     blob_out = _DataBlob()
     if not crypt32.CryptUnprotectData(
-        ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+        ctypes.byref(blob_in),
+        None,
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(blob_out),
     ):
         raise OSError("CryptUnprotectData failed")
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
         kernel32.LocalFree(blob_out.pbData)
+
+
+def _default_key_path(target_path: Path) -> Path:
+    """Store fallback Fernet keys in a user-level directory separate from ciphertext (S1)."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    key_dir = base / "web-pilot" / "keys"
+    digest = hashlib.sha256(str(target_path.resolve()).encode("utf-8")).hexdigest()[:12]
+    return key_dir / f"{target_path.stem}-{digest}.key"
 
 
 class _CipherBackend:
@@ -114,9 +168,16 @@ class _CipherBackend:
         else:
             self._key_path.parent.mkdir(parents=True, exist_ok=True)
             key = Fernet.generate_key()
-            self._key_path.write_bytes(key)
-            if sys.platform != "win32":
-                os.chmod(self._key_path, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            try:
+                fd = os.open(str(self._key_path), flags, 0o600)
+            except FileExistsError:
+                key = self._key_path.read_bytes().strip()
+            else:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(key)
+                if sys.platform != "win32":
+                    os.chmod(self._key_path, 0o600)
         self._fernet = Fernet(key)
         return self._fernet
 
@@ -147,7 +208,7 @@ class LocalEncryptedCredentialStore(CredentialProvider):
         force_fernet: bool = False,
     ) -> None:
         self._store_path = store_path
-        kp = key_path if key_path is not None else store_path.with_suffix(".key")
+        kp = key_path if key_path is not None else _default_key_path(store_path)
         self._cipher = _CipherBackend(kp, force_fernet=force_fernet)
         self._cache: dict[str, str] = {}
         if self._store_path.exists():
@@ -204,8 +265,12 @@ class EncryptedStorageStateVault:
     ) -> None:
         self._state_path = state_path
         self._ttl_seconds = ttl_seconds
-        kp = key_path if key_path is not None else state_path.with_suffix(".key")
+        kp = key_path if key_path is not None else _default_key_path(state_path)
         self._cipher = _CipherBackend(kp, force_fernet=force_fernet)
+
+    @property
+    def key_path(self) -> Path:
+        return self._cipher._key_path
 
     def save(self, state: dict[str, Any], *, now: float | None = None) -> None:
         self._state_path.parent.mkdir(parents=True, exist_ok=True)

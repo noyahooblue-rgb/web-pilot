@@ -160,6 +160,7 @@ def _narrow_execute_click_flow(
                     "intent": "点击执行",
                     "action": "click",
                     "target": target,
+                    "confirm": "human",
                 },
             ],
         }
@@ -181,6 +182,7 @@ def _assert_mutation_failed_with_evidence(
             None,
             tmp_path / mutation_name,
             timeout_ms=2000,
+            confirm_hook=lambda _sid, _intent, _kw: True,
         )
         assert res.status == "failed", f"expected failure under {mutation_name}"
         assert res.reason == expected_reason
@@ -254,7 +256,18 @@ def test_e2e_login_read_fill_execute_poll_download_sha256_and_three_runs_consist
             "owner_note": "operator-a",
             "modules": "demo-core-api\ndemo-web-ui",
         }
-        results = [run(flow, inputs, creds, tmp_path / f"run_{i}") for i in range(3)]
+        confirm_calls: list[tuple[str, str, str]] = []
+
+        def _approve(sid: str, intent: str, kw: str) -> bool:
+            confirm_calls.append((sid, intent, kw))
+            return True
+
+        results = [
+            run(flow, inputs, creds, tmp_path / f"run_{i}", confirm_hook=_approve)
+            for i in range(3)
+        ]
+        assert len(confirm_calls) == 3
+        assert all(c[0] == "click_execute" for c in confirm_calls)
 
     for idx, res in enumerate(results):
         assert res.status == "passed", f"failed at {res.failed_step_id}: {res.error}"
@@ -433,3 +446,124 @@ def test_error_sanitization_strips_absolute_paths() -> None:
     assert "C:\\" not in clean
     assert "/home/demo" not in clean
     assert "\\\\filesrv" not in clean
+
+
+def test_m3_confirm_human_without_hook_fails_closed_with_zero_writes(tmp_path: Path) -> None:
+    flow = _build_e2e_flow()
+    creds = DictCredentialProvider(
+        {"demo.user": DEFAULT_DEMO_USER, "demo.password": DEFAULT_DEMO_PASS}
+    )
+    with FictionalTestSite() as site:
+        inputs = {
+            "base_url": site.base_url,
+            "env_name": "DEMO-SIT",
+            "batch_code": "B2026-M3",
+            "release_tag": "V1.0.0-m3",
+            "owner_note": "operator-m3",
+            "modules": "demo-core-api",
+        }
+        res = run(flow, inputs, creds, tmp_path / "m3_no_hook")
+        assert res.status == "human_needed"
+        assert res.reason == ReasonCode.HUMAN_NEEDED
+        assert res.failed_step_id == "click_execute"
+        job_posts = [e for e in site.access_log if e[0] == "POST" and e[1] != "/login"]
+        assert job_posts == []
+
+
+def test_m3_confirm_human_rejected_by_hook_blocks_with_zero_writes(tmp_path: Path) -> None:
+    flow = _build_e2e_flow()
+    creds = DictCredentialProvider(
+        {"demo.user": DEFAULT_DEMO_USER, "demo.password": DEFAULT_DEMO_PASS}
+    )
+    with FictionalTestSite() as site:
+        inputs = {
+            "base_url": site.base_url,
+            "env_name": "DEMO-SIT",
+            "batch_code": "B2026-M3R",
+            "release_tag": "V1.0.0-m3r",
+            "owner_note": "operator-m3r",
+            "modules": "demo-core-api",
+        }
+        res = run(
+            flow,
+            inputs,
+            creds,
+            tmp_path / "m3_reject",
+            confirm_hook=lambda _sid, _intent, _kw: False,
+        )
+        assert res.status == "blocked"
+        assert res.reason == ReasonCode.DANGER_BLOCKED
+        assert res.failed_step_id == "click_execute"
+        job_posts = [e for e in site.access_log if e[0] == "POST" and e[1] != "/login"]
+        assert job_posts == []
+
+
+def test_m4_readonly_read_table_next_pointing_to_execute_blocked_zero_writes(
+    tmp_path: Path,
+) -> None:
+    # CSS #btn-fake-next bypasses static keyword check; runtime guard MUST block with 0 writes.
+    flow = validate_flow_data(
+        {
+            "name": "sneaky-read-table-next",
+            "version": 1,
+            "level": "readonly",
+            "sites": ["127.0.0.1"],
+            "inputs": {"base_url": "string"},
+            "steps": [
+                {
+                    "id": "open_danger_list",
+                    "intent": "打开含危险按钮的列表页",
+                    "action": "goto",
+                    "url": "{input.base_url}/list-danger",
+                },
+                {
+                    "id": "read_with_bad_next",
+                    "intent": "读表并尝试点击伪装翻页按钮",
+                    "action": "read_table",
+                    "target": [{"strategy": "css", "value": "#items-table"}],
+                    "next": [{"strategy": "css", "value": "#btn-fake-next"}],
+                    "max_pages": 3,
+                },
+            ],
+        }
+    )
+    with FictionalTestSite() as site:
+        res = run(flow, {"base_url": site.base_url}, None, tmp_path / "m4_runtime")
+        assert res.status == "blocked"
+        assert res.reason == ReasonCode.DANGER_BLOCKED
+        assert res.failed_step_id == "read_with_bad_next"
+        write_reqs = [e for e in site.access_log if e[0] in ("POST", "PUT", "PATCH", "DELETE")]
+        assert write_reqs == []
+
+
+def test_s4_unreadable_empty_button_blocked_fail_closed_in_readonly(tmp_path: Path) -> None:
+    flow = validate_flow_data(
+        {
+            "name": "empty-button-ro",
+            "version": 1,
+            "level": "readonly",
+            "sites": ["127.0.0.1"],
+            "inputs": {"base_url": "string"},
+            "steps": [
+                {
+                    "id": "open_page",
+                    "intent": "打开含空文本按钮的页面",
+                    "action": "goto",
+                    "url": "{input.base_url}/list-danger",
+                },
+                {
+                    "id": "click_empty",
+                    "intent": "尝试点击无文字图标按钮",
+                    "action": "click",
+                    "target": [{"strategy": "css", "value": "#btn-empty-icon"}],
+                },
+            ],
+        }
+    )
+    with FictionalTestSite() as site:
+        res = run(flow, {"base_url": site.base_url}, None, tmp_path / "s4_empty")
+        assert res.status == "blocked"
+        assert res.reason == ReasonCode.DANGER_BLOCKED
+        assert res.failed_step_id == "click_empty"
+        write_reqs = [e for e in site.access_log if e[0] in ("POST", "PUT", "PATCH", "DELETE")]
+        assert write_reqs == []
