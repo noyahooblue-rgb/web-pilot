@@ -401,6 +401,32 @@ def validate_flow_data(data: Any) -> FlowDefinition:
                         step_id=sid,
                     )
 
+        # M3 static guard: write flow danger clicks MUST declare confirm: human
+        if level == "write" and action == "click" and confirm != "human":
+            for cand in target:
+                hit = matches_danger_keyword(cand.display_text(), danger_words)
+                if hit is not None:
+                    raise FlowValidationError(
+                        f"write flow danger click matching '{hit}' requires confirm: human",
+                        step_id=sid,
+                    )
+
+        # M4 static guard: read_table pagination next button must also obey danger keyword rules
+        if action == "read_table" and n_target:
+            for cand in n_target:
+                hit = matches_danger_keyword(cand.display_text(), danger_words)
+                if hit is not None:
+                    if level == "readonly":
+                        raise FlowValidationError(
+                            f"readonly flow read_table next forbids danger keyword '{hit}'",
+                            step_id=sid,
+                        )
+                    if confirm != "human":
+                        raise FlowValidationError(
+                            f"write flow read_table danger next '{hit}' requires confirm: human",
+                            step_id=sid,
+                        )
+
         parsed_steps.append(
             FlowStep(
                 id=sid,

@@ -9,7 +9,11 @@ from pathlib import Path
 
 from playwright.sync_api import Page
 
-from web_pilot.credentials import DictCredentialProvider, LocalEncryptedCredentialStore
+from web_pilot.credentials import (
+    DictCredentialProvider,
+    EncryptedStorageStateVault,
+    LocalEncryptedCredentialStore,
+)
 from web_pilot.engine import ReasonCode, run
 from web_pilot.flow import FlowDefinition, validate_flow_data
 from web_pilot.testsite import FictionalTestSite
@@ -209,3 +213,24 @@ def test_hitl_two_factor_stops_and_resumes(tmp_path: Path) -> None:
 
 def test_hitl_captcha_stops_and_resumes(tmp_path: Path) -> None:
     _run_hitl_case("/login-captcha", "captcha", tmp_path)
+
+
+def test_s1_default_fernet_key_is_separated_from_ciphertext_dir_for_store_and_vault(
+    tmp_path: Path,
+) -> None:
+    canary_pw = "Canary-" + "S1Sep-" + "4412"
+    store_path = tmp_path / "data" / "creds.enc"
+    store = LocalEncryptedCredentialStore(store_path, force_fernet=True)
+    store.set("demo.password", canary_pw)
+    assert store.key_path.exists()
+    assert store.key_path.parent != store_path.parent
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(store.key_path).st_mode) == 0o600
+
+    state_path = tmp_path / "data" / "state.enc"
+    vault = EncryptedStorageStateVault(state_path, force_fernet=True)
+    vault.save({"cookies": [], "origins": []}, now=1000.0)
+    assert vault.key_path.exists()
+    assert vault.key_path.parent != state_path.parent
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(vault.key_path).st_mode) == 0o600

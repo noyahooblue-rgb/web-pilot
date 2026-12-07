@@ -226,3 +226,21 @@ def test_diff_flows_detects_modified_step() -> None:
     f2 = validate_flow_data(raw2)
     diffs = {d.step_id: d.kind for d in diff_flows(f1, f2).changes}
     assert diffs == {"open_list": "modified"}
+
+
+def test_m3_write_flow_danger_click_without_confirm_human_reports_step_id() -> None:
+    bad_write = _valid_write_flow()
+    bad_write["steps"][2].pop("confirm", None)
+    with pytest.raises(FlowValidationError) as exc:
+        validate_flow_data(bad_write)
+    assert exc.value.step_id == "click_exec"
+    assert "confirm: human" in str(exc.value)
+
+
+def test_m4_readonly_read_table_next_danger_keyword_reports_step_id() -> None:
+    bad_next = _valid_readonly_flow()
+    bad_next["steps"][1]["next"] = [{"strategy": "role", "role": "button", "name": "执行"}]
+    bad_next["steps"][1]["max_pages"] = 3
+    with pytest.raises(FlowValidationError) as exc:
+        validate_flow_data(bad_next)
+    assert exc.value.step_id == "read_rows"

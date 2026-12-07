@@ -197,23 +197,31 @@ def _check_danger_element(
     candidates: tuple[LocatorCandidate, ...],
     danger_keywords: tuple[str, ...],
 ) -> str | None:
-    """Check declared locator text and live DOM text/attributes against danger keywords."""
+    """Check declared locator text and live DOM text/attributes against danger keywords.
+
+    Fail-closed (S4): if neither inner_text nor identifying attributes can be read from
+    the live element, return '<unreadable_element>' rather than allowing the click.
+    """
     for cand in candidates:
         hit = matches_danger_keyword(cand.display_text(), danger_keywords)
         if hit is not None:
             return hit
     snippets: list[str] = []
     try:
-        snippets.append(str(loc.inner_text(timeout=1000)))
+        txt = str(loc.inner_text(timeout=1000)).strip()
+        if txt:
+            snippets.append(txt)
     except Exception:
         pass
     for attr in ("aria-label", "value", "title", "name"):
         try:
             v = loc.get_attribute(attr, timeout=500)
-            if v:
-                snippets.append(str(v))
+            if v and str(v).strip():
+                snippets.append(str(v).strip())
         except Exception:
             pass
+    if not snippets:
+        return "<unreadable_element>"
     for text in snippets:
         hit = matches_danger_keyword(text, danger_keywords)
         if hit is not None:
@@ -301,6 +309,8 @@ def run(
     storage_state_ttl_seconds: float = 3600.0,
     now_fn: Callable[[], float] | None = None,
     human_continue_hook: Callable[[Page, str], None] | None = None,
+    confirm_hook: Callable[[str, str, str], bool] | None = None,
+    stop_before_confirm: bool = False,
 ) -> RunResult:
     """Execute a validated FlowDefinition deterministically with zero model calls (W-03/W-04)."""
     wd = Path(workdir)
@@ -343,32 +353,53 @@ def run(
         if loaded_state is not None:
             ctx_kwargs["storage_state"] = loaded_state
         context: BrowserContext = browser.new_context(**ctx_kwargs)
+        in_login_step = [False]
+        if flow.level == "readonly":
+            # S4 network-level readonly fallback: block non-GET/HEAD/OPTIONS outside login steps.
+            def _readonly_route_guard(route: Any) -> None:
+                method = str(route.request.method).upper()
+                if method not in {"GET", "HEAD", "OPTIONS"} and not in_login_step[0]:
+                    route.abort("blockedbyclient")
+                else:
+                    route.continue_()
+
+            context.route("**/*", _readonly_route_guard)
+
         page: Page = context.new_page()
         page.set_default_timeout(timeout_ms)
 
         try:
             for step in steps_to_run:
+                # M6: verification replay stops cleanly before the first confirm:human step
+                if stop_before_confirm and step.confirm == "human":
+                    break
                 attempts = step.retries + 1
                 step_ev: StepEvidence | None = None
                 for _attempt in range(attempts):
-                    step_ev = _execute_step(
-                        page=page,
-                        context=context,
-                        flow=flow,
-                        step=step,
-                        inputs=run_inputs,
-                        step_outputs=step_outputs,
-                        creds=creds,
-                        secrets=secrets,
-                        ev_dir=ev_dir,
-                        dl_dir=dl_dir,
-                        default_timeout_ms=timeout_ms,
-                        vault=vault,
-                        has_loaded_state=loaded_state is not None,
-                        now_fn=now_fn,
-                        human_continue_hook=human_continue_hook,
-                    )
-                    if step_ev.status == "passed":
+                    in_login_step[0] = step.action == "login"
+                    try:
+                        step_ev = _execute_step(
+                            page=page,
+                            context=context,
+                            flow=flow,
+                            step=step,
+                            inputs=run_inputs,
+                            step_outputs=step_outputs,
+                            creds=creds,
+                            secrets=secrets,
+                            ev_dir=ev_dir,
+                            dl_dir=dl_dir,
+                            default_timeout_ms=timeout_ms,
+                            vault=vault,
+                            has_loaded_state=loaded_state is not None,
+                            now_fn=now_fn,
+                            human_continue_hook=human_continue_hook,
+                            confirm_hook=confirm_hook,
+                            stop_before_confirm=stop_before_confirm,
+                        )
+                    finally:
+                        in_login_step[0] = False
+                    if step_ev.status in {"passed", "stopped_before_confirm"}:
                         break
                     # Never retry security blocks or HITL stops
                     if step_ev.reason in {
@@ -379,6 +410,8 @@ def run(
                     }:
                         break
                 assert step_ev is not None
+                if step_ev.status == "stopped_before_confirm":
+                    break
                 evidence_list.append(step_ev)
                 if step_ev.status != "passed":
                     return RunResult(
@@ -445,6 +478,8 @@ def _execute_step(
     has_loaded_state: bool,
     now_fn: Callable[[], float] | None,
     human_continue_hook: Callable[[Page, str], None] | None,
+    confirm_hook: Callable[[str, str, str], bool] | None,
+    stop_before_confirm: bool,
 ) -> StepEvidence:
     t0 = time.monotonic()
     step_timeout = step.timeout_ms or default_timeout_ms
@@ -489,6 +524,23 @@ def _execute_step(
         )
 
     try:
+        if step.confirm == "human" and step.action not in {"click", "read_table"}:
+            if stop_before_confirm:
+                return _finish("stopped_before_confirm", ReasonCode.OK)
+            if confirm_hook is None:
+                return _finish(
+                    "human_needed",
+                    ReasonCode.HUMAN_NEEDED,
+                    f"step '{step.id}' requires human confirmation (confirm:human) "
+                    "but no confirm_hook was provided",
+                )
+            if not confirm_hook(step.id, step.intent, "confirm:human"):
+                return _finish(
+                    "blocked",
+                    ReasonCode.DANGER_BLOCKED,
+                    f"human rejected confirmation for step '{step.id}'",
+                )
+
         if step.action == "goto":
             if not step.url:
                 return _finish("failed", ReasonCode.INVALID_FLOW, "goto step missing url")
@@ -620,6 +672,26 @@ def _execute_step(
                         ReasonCode.DANGER_BLOCKED,
                         f"readonly flow blocked danger click matching '{hit}'",
                     )
+            else:
+                # M3: write flow confirm:human or runtime danger click requires human confirmation
+                hit = _check_danger_element(loc, step.target, flow.danger_keywords)
+                if step.confirm == "human" or hit is not None:
+                    if stop_before_confirm:
+                        return _finish("stopped_before_confirm", ReasonCode.OK)
+                    reason_kw = hit or "confirm:human"
+                    if confirm_hook is None:
+                        return _finish(
+                            "human_needed",
+                            ReasonCode.HUMAN_NEEDED,
+                            f"step '{step.id}' requires human confirmation ({reason_kw}) "
+                            "but no confirm_hook was provided",
+                        )
+                    if not confirm_hook(step.id, step.intent, reason_kw):
+                        return _finish(
+                            "blocked",
+                            ReasonCode.DANGER_BLOCKED,
+                            f"human rejected confirmation for step '{step.id}' ({reason_kw})",
+                        )
             try:
                 loc.click(timeout=min(step_timeout, 2500))
             except Exception as exc:
@@ -704,6 +776,30 @@ def _execute_step(
                 next_loc, _ = _resolve_locator(page, step.next_target)
                 if next_loc is None:
                     break
+                # M4: read_table pagination button must pass the same danger-element guard
+                next_hit = _check_danger_element(next_loc, step.next_target, flow.danger_keywords)
+                if next_hit is not None:
+                    if flow.level == "readonly":
+                        return _finish(
+                            "blocked",
+                            ReasonCode.DANGER_BLOCKED,
+                            f"readonly flow blocked danger read_table next ('{next_hit}')",
+                        )
+                    if stop_before_confirm:
+                        return _finish("stopped_before_confirm", ReasonCode.OK)
+                    if confirm_hook is None:
+                        return _finish(
+                            "human_needed",
+                            ReasonCode.HUMAN_NEEDED,
+                            f"read_table next '{step.id}' requires human confirmation ({next_hit}) "
+                            "but no confirm_hook was provided",
+                        )
+                    if not confirm_hook(step.id, step.intent, next_hit):
+                        return _finish(
+                            "blocked",
+                            ReasonCode.DANGER_BLOCKED,
+                            f"human rejected confirmation for read_table next '{step.id}'",
+                        )
                 try:
                     next_loc.click(timeout=min(step_timeout, 2500))
                 except Exception as exc:
@@ -711,6 +807,12 @@ def _execute_step(
                         "failed", ReasonCode.PAGE_CHANGED, f"next page click blocked: {exc}"
                     )
                 page.wait_for_load_state("domcontentloaded", timeout=step_timeout)
+                if not _is_site_allowed(page.url, flow.sites):
+                    return _finish(
+                        "blocked",
+                        ReasonCode.SITE_BLOCKED,
+                        f"read_table pagination navigated outside allowlist: {page.url}",
+                    )
             step_output = all_rows
 
         elif step.action == "download":
