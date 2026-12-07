@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import html
 import json
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Form, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from web_pilot.engine import RunResult
@@ -702,8 +703,11 @@ def create_workbench_app(
         return RedirectResponse(url=f"/proposals/{proposal_id}", status_code=303)
 
     @app.post("/proposals/{proposal_id}/reject")
-    def proposal_reject(proposal_id: str, reason: str = Form(default="")) -> RedirectResponse:
+    async def proposal_reject(proposal_id: str, request: Request) -> RedirectResponse:
         pp, _prop = _load_proposal_by_id(proposal_id)
+        raw_body = (await request.body()).decode("utf-8", errors="replace")
+        parsed = urllib.parse.parse_qs(raw_body)
+        reason = (parsed.get("reason") or [request.query_params.get("reason", "")])[0]
         try:
             reject_proposal(pp, reason=reason)
         except Exception as exc:
