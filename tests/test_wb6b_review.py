@@ -9,6 +9,9 @@ P1-WB6-3  a request whose body framing is ambiguous or broken is answered 400 an
           the upstream: Content-Length together with Transfer-Encoding, several different
           Content-Length values, a Content-Length that is not a number, a Transfer-Encoding
           other than chunked, a chunk size that is not hex.
+P2        headers named in Connection are not forwarded; an idle client connection times out;
+          every context with a gate closes the gate in a finally (close_gated), also in the
+          healer and the recorder; ::ffff:127.0.0.1 is loopback.
 """
 
 from __future__ import annotations
@@ -17,10 +20,12 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from web_pilot import net_guard
+from web_pilot import net_guard, site_gate
 from web_pilot.site_gate import SiteGate, connect_allowed, is_site_allowed
 from web_pilot.testsite import FictionalTestSite
 
@@ -281,3 +286,82 @@ def test_well_formed_bodies_still_go_through(upstream: _RawUpstream) -> None:
     status, reached = _post(upstream, "Transfer-Encoding: chunked\r\n", b"4\r\nabcd\r\n0\r\n\r\n")
     assert status == 200
     assert reached and reached[-1].endswith(b"4\r\nabcd\r\n0\r\n\r\n")
+
+
+# --- P2 -----------------------------------------------------------------------------------------
+
+
+def test_headers_named_in_connection_are_not_forwarded(upstream: _RawUpstream) -> None:
+    with SiteGate(("127.0.0.1",)) as gate:
+        reply = _raw(
+            gate,
+            (
+                f"GET http://127.0.0.1:{upstream.port}/x HTTP/1.1\r\nHost: x\r\n"
+                "Connection: X-Hop-Secret, keep-alive\r\nX-Hop-Secret: 1\r\nX-Keep: 2\r\n\r\n"
+            ).encode(),
+        )
+    assert _status(reply) == 200
+    time.sleep(0.7)
+    sent = b"".join(upstream.requests).lower()
+    assert b"x-keep: 2" in sent
+    assert b"x-hop-secret" not in sent
+
+
+def test_an_idle_client_connection_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(site_gate, "CLIENT_TIMEOUT", 0.5, raising=False)
+    with SiteGate(("127.0.0.1",)) as gate:
+        port = int(gate.proxy["server"].rsplit(":", 1)[1])
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            t0 = time.monotonic()
+            try:
+                data = sock.recv(10)
+            except (TimeoutError, OSError):
+                data = b"still-open"
+            assert data == b"", "the gate kept an idle client connection open"
+            assert time.monotonic() - t0 < 3
+
+
+class _FakeContext:
+    def __init__(self, fail: bool) -> None:
+        self.fail = fail
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+        if self.fail:
+            raise RuntimeError("browser died")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_close_gated_always_closes_the_gate(fail: bool) -> None:
+    close_gated: Any = getattr(site_gate, "close_gated")  # noqa: B009 - added by the fix
+    ctx = _FakeContext(fail)
+    gate = SiteGate(("127.0.0.1",))
+    site_gate._GATES[ctx] = gate  # type: ignore[index]
+    close_gated(ctx)
+    assert ctx.closed
+    assert gate._closed
+
+
+@pytest.mark.parametrize("module", ["healer.py", "recorder.py", "engine.py"])
+def test_every_gated_context_is_closed_through_close_gated(module: str) -> None:
+    src = (Path(site_gate.__file__).parent / module).read_text(encoding="utf-8")
+    assert "new_gated_context(" in src
+    assert "context.close()" not in src  # a bare close would leave the gate to an event
+    assert "close_gated(context)" in src
+
+
+@pytest.mark.parametrize(
+    ("host", "loopback"),
+    [
+        ("::ffff:127.0.0.1", True),
+        ("[::ffff:127.0.0.1]", True),
+        ("::ffff:7f00:1", True),
+        ("::ffff:192.0.2.1", False),
+        ("127.0.0.1", True),
+        ("::1", True),
+        ("192.0.2.1", False),
+    ],
+)
+def test_ipv4_mapped_loopback_is_loopback(host: str, loopback: bool) -> None:
+    assert site_gate._is_loopback(host) is loopback
