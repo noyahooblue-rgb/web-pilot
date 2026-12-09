@@ -19,7 +19,7 @@
 
 ## 静态门禁与度量
 - `python -m web_pilot.gate .` 在没有安装 Playwright 的机器上也能运行。门禁没有任何豁免机制（没有注释标记、没有文件或目录白名单），门禁自身的源码和 `.github/` 下的工作流同样被扫描；工作流里出现 `secrets` 引用、`pull_request_target` 或 `self-hosted` 即失败。
-- `python -m web_pilot.bench` 是度量脚手架：`--list` 列出场景，`--out` 保存一次运行，`--compare 前.json 后.json` 输出前后对照表。
+- `python -m web_pilot.bench` 是度量脚手架：`--list` 列出场景，`--out` 保存一次运行，`--compare 前.json 后.json` 输出前后对照表。手动触发的 `Bench` 工作流在 Windows 和 Linux 上各跑一遍，结果作为 artifact。
 
 ## 本地快速验证
 
