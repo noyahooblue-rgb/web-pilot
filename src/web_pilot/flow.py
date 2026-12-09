@@ -201,6 +201,7 @@ class FlowDefinition:
     inputs: dict[str, str] = field(default_factory=dict)
     outputs: dict[str, str] = field(default_factory=dict)
     login: str | None = None
+    login_path: str | None = None
     extra_danger_keywords: tuple[str, ...] = ()
     hitl_selectors: tuple[str, ...] = ()
     hitl_keywords: tuple[str, ...] = ()

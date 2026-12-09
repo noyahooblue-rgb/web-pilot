@@ -235,6 +235,21 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/ajax-login":
+                # Login WITHOUT a <form>: the button's script POSTs the credentials (WB3a tests).
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body>"
+                    "<h1>虚构脚本登录页</h1>"
+                    "<label for='u'>账号</label><input id='u' type='text' />"
+                    "<label for='p'>口令</label><input id='p' type='password' />"
+                    "<button type='button' id='btn-in' onclick=\"fetch('/api/ajax-login',"
+                    "{method:'POST',body:JSON.stringify({u:document.getElementById('u').value,"
+                    "p:document.getElementById('p').value})}).then(r=>{if(r.ok)"
+                    "{location.href='/list?page=1'}})\">进入</button>"
+                    "</body></html>"
+                )
+                return
+
             if path == "/external-link":
                 ext_target = qs.get("to", ["https://outside.example.invalid/landing"])[0]
                 self._send_html(
@@ -396,6 +411,18 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Set-Cookie", "wp_session=valid-demo-session; Path=/")
                 self.send_header("Location", "/list?page=1")
                 self.end_headers()
+                return
+
+            if self.path == "/api/ajax-login":
+                creds = json.loads(raw_body or "{}")
+                if creds.get("u") == state.username and creds.get("p") == state.password:
+                    self.send_response(200)
+                    self.send_header("Set-Cookie", "wp_session=valid-demo-session; Path=/")
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok": true}')
+                    return
+                self._send_json({"ok": False}, status=401)
                 return
 
             if self.path == "/api/ajax-write":

@@ -40,6 +40,13 @@ HUMAN_MAX_POSTS = 5
 
 
 @dataclass(frozen=True)
+class AllowedRequest:
+    method: str
+    target: str  # origin + path only: never the query string or the body
+    reason_code: str
+
+
+@dataclass(frozen=True)
 class BlockedRequest:
     method: str
     target: str  # origin + path only: query strings can carry secrets
@@ -76,6 +83,7 @@ class LoginPolicy:
         self._human_max_posts = human_max_posts
         self._lock = threading.Lock()
         self.blocked: list[BlockedRequest] = []
+        self.allowed: list[AllowedRequest] = []
         self._mode: str | None = None  # None | "login" | "human"
         self._origin = ""
         self._paths: frozenset[str] = frozenset()
@@ -204,6 +212,7 @@ def arm_login(
     page: Page,
     password_box: Locator,
     danger_keywords: tuple[str, ...],
+    login_path: str | None = None,
 ) -> str | None:
     """Arm the login allowance from the form that holds `password_box`.
 
@@ -231,7 +240,9 @@ def open_login_window(context: BrowserContext) -> None:
         policy.open_window()
 
 
-def open_human_window(context: BrowserContext, page: Page) -> None:
+def open_human_window(
+    context: BrowserContext, page: Page, danger_keywords: tuple[str, ...] = ()
+) -> None:
     """Allow the POST targets of the forms on the page a person is about to work on."""
     policy = policy_for(context)
     if policy is None:

@@ -119,7 +119,7 @@ def test_close_revokes_everything() -> None:
 def test_human_window_allows_the_listed_form_paths_only_and_is_bounded() -> None:
     policy, clock = _policy()
     policy.open_human_window(ORIGIN, {"/login-2fa"})
-    clock.now += 3600.0  # a person takes as long as they take
+    clock.now += 540.0  # a person takes a while, but the window is capped at 10 minutes
     results = [policy.allows("POST", f"{ORIGIN}/login-2fa") for _ in range(6)]
     assert results == [True] * 5 + [False]
     policy.close()
