@@ -268,7 +268,7 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/login-extra":
-                # A login form plus a button OUTSIDE it whose script posts to the same path (WB-R1b).
+                # A login form plus a button OUTSIDE it that posts to the same path (WB-R1b).
                 self._send_html(
                     "<!doctype html><html lang='zh-CN'><body>"
                     "<h1>虚构登录页（带额外按钮）</h1>"
