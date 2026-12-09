@@ -888,6 +888,7 @@ def record_flow(
         workdir / "verify_replay",
         headless=headless,
         stop_before_confirm=(level == "write" and has_confirm_step),
+        evidence_screenshots="all",
     )
     if replay_res.status != "passed":
         return RecordResult(

@@ -41,6 +41,30 @@ class HITLDetection:
     detail: str
 
 
+_PROBE_JS = """(selectors) => ({
+  hits: selectors.map(sel => {
+    try {
+      const el = document.querySelector(sel);
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+    } catch (e) {
+      return null;  // not a CSS selector (e.g. a Playwright engine): ask Playwright instead
+    }
+  }),
+  text: document.body ? document.body.innerText : '',
+})"""
+
+
+def _selector_visible(page: Any, sel: str) -> bool:
+    """Playwright's own verdict, for selectors the page's CSS engine cannot evaluate."""
+    try:
+        loc = page.locator(sel)
+        return bool(loc.count() > 0 and loc.first.is_visible())
+    except Exception:
+        return False
+
+
 def detect_human_needed(
     page: Any,
     *,
@@ -49,29 +73,32 @@ def detect_human_needed(
 ) -> HITLDetection | None:
     """Inspect a Playwright page for QR login, 2FA, or CAPTCHA triggers (R10).
 
-    Never attempts to solve CAPTCHAs or automate 2FA.
+    One ``page.evaluate`` answers every CSS selector and returns the body text; the keyword and
+    selector lists stay in Python so there is a single source for them. Selectors the browser's
+    CSS engine rejects fall back to Playwright. Order of checks and results match the old
+    serial implementation. Never attempts to solve CAPTCHAs or automate 2FA.
     """
-    for kind, selectors in DEFAULT_HITL_SELECTORS.items():
-        for sel in selectors:
-            try:
-                loc = page.locator(sel)
-                if loc.count() > 0 and loc.first.is_visible():
-                    return HITLDetection(kind=kind, detail=f"matched selector {sel}")
-            except Exception:
-                continue
-
-    for sel in extra_selectors:
-        try:
-            loc = page.locator(sel)
-            if loc.count() > 0 and loc.first.is_visible():
-                return HITLDetection(kind="custom", detail=f"matched custom selector {sel}")
-        except Exception:
-            continue
-
+    default_pairs = [(kind, sel) for kind, sels in DEFAULT_HITL_SELECTORS.items() for sel in sels]
+    all_selectors = [sel for _kind, sel in default_pairs] + list(extra_selectors)
     try:
-        body_text = str(page.locator("body").inner_text(timeout=1500))
+        probe = page.evaluate(_PROBE_JS, all_selectors)
+        hits = list(probe["hits"])
+        body_text = str(probe["text"] or "")
     except Exception:
+        hits = [None] * len(all_selectors)
         body_text = ""
+
+    def visible(idx: int) -> bool:
+        verdict = hits[idx]
+        return _selector_visible(page, all_selectors[idx]) if verdict is None else bool(verdict)
+
+    for idx, (kind, sel) in enumerate(default_pairs):
+        if visible(idx):
+            return HITLDetection(kind=kind, detail=f"matched selector {sel}")
+
+    for offset, sel in enumerate(extra_selectors):
+        if visible(len(default_pairs) + offset):
+            return HITLDetection(kind="custom", detail=f"matched custom selector {sel}")
 
     lower_body = body_text.lower()
     for kind, keywords in DEFAULT_HITL_KEYWORDS.items():

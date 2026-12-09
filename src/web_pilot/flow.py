@@ -77,6 +77,7 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
         },
+        "evidence_screenshots": {"type": "string", "enum": ["all", "key", "none"]},
         "steps": {
             "type": "array",
             "minItems": 1,
@@ -309,6 +310,11 @@ def validate_flow_data(data: Any) -> FlowDefinition:
         raise FlowValidationError("sites allowlist must not be empty")
 
     level = str(data["level"])
+    evidence_mode = str(data["evidence_screenshots"]) if data.get("evidence_screenshots") else None
+    if level == "write" and evidence_mode == "none":
+        raise FlowValidationError(
+            "evidence_screenshots 'none' is not allowed for write-level flows"
+        )
     inputs = {str(k): str(v) for k, v in (data.get("inputs") or {}).items()}
     outputs = {str(k): str(v) for k, v in (data.get("outputs") or {}).items()}
     extra_danger = tuple(str(x) for x in (data.get("extra_danger_keywords") or []))
@@ -474,6 +480,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
         extra_danger_keywords=extra_danger,
         hitl_selectors=tuple(str(x) for x in (data.get("hitl_selectors") or [])),
         hitl_keywords=tuple(str(x) for x in (data.get("hitl_keywords") or [])),
+        evidence_screenshots=evidence_mode,
         steps=tuple(parsed_steps),
     )
 

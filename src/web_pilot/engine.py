@@ -22,6 +22,12 @@ from web_pilot.credentials import (
     EncryptedStorageStateVault,
     collect_secrets,
 )
+from web_pilot.evidence import (
+    resolve_screenshot_mode,
+    take_screenshot,
+    wants_after,
+    wants_before,
+)
 from web_pilot.flow import (
     FlowDefinition,
     FlowStep,
@@ -259,6 +265,15 @@ def _capture_snapshot_excerpt(page: Page, secrets: list[str], limit: int = 1200)
     return scrubbed[:limit]
 
 
+_ELEMENT_TEXTS_JS = """(el) => [
+  typeof el.innerText === 'string' ? el.innerText : '',
+  el.getAttribute('aria-label'),
+  el.getAttribute('value'),
+  el.getAttribute('title'),
+  el.getAttribute('name'),
+]"""
+
+
 def _check_danger_element(
     loc: Locator,
     candidates: tuple[LocatorCandidate, ...],
@@ -273,20 +288,14 @@ def _check_danger_element(
         hit = matches_danger_keyword(cand.display_text(), danger_keywords)
         if hit is not None:
             return hit
+    # One round trip: visible text plus the four identifying attributes (was five).
     snippets: list[str] = []
     try:
-        txt = str(loc.inner_text(timeout=1000)).strip()
-        if txt:
-            snippets.append(txt)
+        raw = loc.evaluate(_ELEMENT_TEXTS_JS, timeout=1500)
     except Exception:
-        pass
-    for attr in ("aria-label", "value", "title", "name"):
-        try:
-            v = loc.get_attribute(attr, timeout=500)
-            if v and str(v).strip():
-                snippets.append(str(v).strip())
-        except Exception:
-            pass
+        raw = None
+    if isinstance(raw, list):
+        snippets = [str(t).strip() for t in raw if t is not None and str(t).strip()]
     if not snippets:
         return "<unreadable_element>"
     for text in snippets:
@@ -349,12 +358,21 @@ def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
         raise
 
 
+_TABLE_JS = """(table) => ({
+  headers: [...table.querySelectorAll('thead th')].map(e => e.innerText),
+  rows: [...table.querySelectorAll('tbody tr')].map(
+    tr => [...tr.querySelectorAll('td')].map(e => e.innerText)
+  ),
+})"""
+
+
 def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
-    headers = [str(h).strip() for h in table_loc.locator("thead th").all_inner_texts()]
+    """Read a table with a single round trip."""
+    data = table_loc.evaluate(_TABLE_JS)
+    headers = [str(h).strip() for h in data["headers"]]
     rows_out: list[dict[str, str]] = []
-    tr_list = table_loc.locator("tbody tr")
-    for idx in range(tr_list.count()):
-        cells = [str(c).strip() for c in tr_list.nth(idx).locator("td").all_inner_texts()]
+    for raw_cells in data["rows"]:
+        cells = [str(c).strip() for c in raw_cells]
         if headers and len(headers) == len(cells):
             rows_out.append(dict(zip(headers, cells, strict=False)))
         else:
@@ -382,6 +400,11 @@ def run(
     evidence_screenshots: str | None = None,
 ) -> RunResult:
     """Execute a validated FlowDefinition deterministically with zero model calls (W-03/W-04)."""
+    shot_mode = resolve_screenshot_mode(
+        flow.level,
+        evidence_screenshots or flow.evidence_screenshots,
+        debug=not headless,
+    )
     wd = Path(workdir)
     ev_dir = wd / "evidence"
     dl_dir = wd / "downloads"
@@ -431,6 +454,7 @@ def run(
         page: Page = context.new_page()
         page.set_default_timeout(timeout_ms)
 
+        last_shot: list[str | None] = [None]
         try:
             for step in steps_to_run:
                 # M6: verification replay stops cleanly before the first confirm:human step
@@ -459,6 +483,9 @@ def run(
                             human_continue_hook=human_continue_hook,
                             confirm_hook=confirm_hook,
                             stop_before_confirm=stop_before_confirm,
+                            shot_mode=shot_mode,
+                            is_last=step is steps_to_run[-1],
+                            last_shot=last_shot,
                         )
                     finally:
                         in_login_step[0] = False
@@ -543,17 +570,25 @@ def _execute_step(
     human_continue_hook: Callable[[Page, str], None] | None,
     confirm_hook: Callable[[str, str, str], bool] | None,
     stop_before_confirm: bool,
+    shot_mode: str = "all",
+    is_last: bool = False,
+    last_shot: list[str | None] | None = None,
 ) -> StepEvidence:
     t0 = time.monotonic()
     step_timeout = step.timeout_ms or default_timeout_ms
     before_path = ev_dir / f"{step.id}_before.png"
     after_path = ev_dir / f"{step.id}_after.png"
-    try:
-        page.screenshot(path=str(before_path))
-        before_str: str | None = before_path.name
-    except Exception:
-        before_str = None
+    retained: list[str | None] = last_shot if last_shot is not None else [None]
+    before_str: str | None = None
+    if wants_before(shot_mode, flow.level, step.action):
+        try:
+            take_screenshot(page, before_path, secrets=secrets)
+            before_str = before_path.name
+            retained[0] = before_str
+        except Exception:
+            before_str = None
 
+    retained_before = retained[0] if before_str is None else None
     degraded = False
     degraded_idx = 0
     step_output: Any = None
@@ -564,11 +599,17 @@ def _execute_step(
         error: str = "",
         out_val: Any = None,
     ) -> StepEvidence:
-        try:
-            page.screenshot(path=str(after_path))
-            after_str: str | None = after_path.name
-        except Exception:
-            after_str = None
+        after_str: str | None = None
+        passed = status in {"passed", "stopped_before_confirm"}
+        if wants_after(shot_mode, step.action, passed=passed, is_last=is_last):
+            try:
+                take_screenshot(page, after_path, secrets=secrets)
+                after_str = after_path.name
+                retained[0] = after_str
+            except Exception:
+                after_str = None
+        # A failed step with no "before" picture of its own points at the state it started from.
+        shown_before = before_str if (before_str or passed) else retained_before
         excerpt = _capture_snapshot_excerpt(page, secrets)
         dur = int((time.monotonic() - t0) * 1000)
         return StepEvidence(
@@ -577,9 +618,10 @@ def _execute_step(
             status=status,
             reason=reason,
             duration_ms=dur,
-            screenshot_before=before_str,
+            screenshot_before=shown_before,
             screenshot_after=after_str,
             snapshot_excerpt=excerpt,
+            text_digest=hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
             locator_degraded=degraded,
             degraded_index=degraded_idx,
             error=sanitize_error(error, secrets) if error else "",

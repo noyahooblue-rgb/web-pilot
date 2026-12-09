@@ -9,6 +9,7 @@ from typing import Any
 
 from playwright.sync_api import Page
 
+from web_pilot.evidence import take_screenshot
 from web_pilot.flow import LocatorCandidate
 from web_pilot.sanitize import scrub_secrets
 
@@ -228,7 +229,7 @@ def capture_page_snapshot(
         annotate_screenshot_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             page.evaluate(_ADD_BADGES_JS, raw_items)
-            page.screenshot(path=str(annotate_screenshot_path), full_page=False)
+            take_screenshot(page, annotate_screenshot_path, secrets=secret_tuple)
             annotated_name = annotate_screenshot_path.name
         finally:
             try:
