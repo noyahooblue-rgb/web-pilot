@@ -39,7 +39,7 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from playwright.sync_api import BrowserContext, Locator, Page
 
@@ -66,9 +66,26 @@ class BlockedRequest:
     reason: str
 
 
+def _authority(parts: SplitResult) -> str:
+    """host[:port] of a split URL, IPv6 in brackets. Never the userinfo (account, password)."""
+    host = (parts.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return host if port is None else f"{host}:{port}"
+
+
 def _origin_of(url: str) -> str:
     parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc}".lower()
+    return f"{parts.scheme.lower()}://{_authority(parts)}"
+
+
+def record_target(url: str) -> str:
+    """What a request record shows: scheme://host[:port]/path. No userinfo, no query string."""
+    return f"{_origin_of(url)}{urlsplit(url).path or '/'}"
 
 
 def _norm_path(path: str) -> str:
@@ -167,10 +184,8 @@ class LoginPolicy:
 
     # -- decisions -------------------------------------------------------------------------
     def refuse(self, method: str, url: str, reason: str) -> None:
-        parts = urlsplit(url)
-        target = f"{_origin_of(url)}{parts.path}"
         with self._lock:
-            self.blocked.append(BlockedRequest(method.upper(), target, reason))
+            self.blocked.append(BlockedRequest(method.upper(), record_target(url), reason))
 
     def allows(self, method: str, url: str) -> bool:
         """True if this request may go out; every decision is recorded (blocked / allowed)."""
@@ -181,9 +196,8 @@ class LoginPolicy:
         if reason is not None:
             self.refuse(m, url, reason)
             return False
-        parts = urlsplit(url)
         with self._lock:
-            self.allowed.append(AllowedRequest(m, f"{_origin_of(url)}{parts.path}", code))
+            self.allowed.append(AllowedRequest(m, record_target(url), code))
         return True
 
     def _decide(self, method: str, url: str) -> tuple[str | None, str]:

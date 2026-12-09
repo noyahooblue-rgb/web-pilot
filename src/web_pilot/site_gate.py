@@ -36,7 +36,7 @@ from typing import Any
 
 from playwright.sync_api import BrowserContext
 
-from web_pilot.net_guard import BlockedRequest
+from web_pilot.net_guard import BlockedRequest, record_target
 
 SITE_BLOCKED = "SITE_BLOCKED"
 CONNECT_TIMEOUT = 30.0
@@ -180,13 +180,16 @@ def _upstream_proxy(scheme: str, host: str) -> tuple[str, int, str] | None:
     return p.hostname, p.port or 80, auth
 
 
-def _split_host_port(authority: str, default_port: int) -> tuple[str, int]:
+def _split_host_port(authority: str, default_port: int) -> tuple[str, int | None]:
+    """host and port of an authority (IPv6 in brackets); port None when it is not a port."""
     if authority.startswith("["):
         host, _, rest = authority[1:].partition("]")
         port = rest[1:] if rest.startswith(":") else ""
     else:
         host, _, port = authority.rpartition(":") if ":" in authority else (authority, "", "")
-    return host, int(port) if port.isdigit() else default_port
+    if not port:
+        return host, default_port
+    return host, int(port) if port.isdigit() and 0 < int(port) < 65536 else None
 
 
 def _pipe(a: socket.socket, b: socket.socket) -> None:
@@ -303,10 +306,13 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
 
         # -- https: a tunnel, judged by its host before it is opened ----------------------------
         def do_CONNECT(self) -> None:  # noqa: N802
-            host, port = _split_host_port(self.path, 443)
-            shown = host if ":" not in host else f"[{host}]"
-            origin = f"https://{shown}" + ("" if port == 443 else f":{port}")
-            if not gate.allows_tunnel(host, port):
+            # A tunnel authority has no userinfo; one that carries it is refused, and the record
+            # never shows it.
+            userinfo, _, authority = self.path.rpartition("@")
+            host, port = _split_host_port(authority, 443)
+            shown = host.lower() if ":" not in host else f"[{host.lower()}]"
+            origin = f"https://{shown}" + ("" if port in (443, None) else f":{port}")
+            if userinfo or port is None or not gate.allows_tunnel(host, port):
                 self._deny("CONNECT", origin)
                 return
             try:
@@ -354,10 +360,10 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
             url = self.path
             parts = urllib.parse.urlsplit(url)
             if parts.scheme != "http" or not parts.hostname:
-                self._deny(method, url.split("?", 1)[0])
+                self._deny(method, record_target(url))
                 return
             if not gate.allows(url):
-                self._deny(method, f"{parts.scheme}://{parts.netloc}{parts.path or '/'}")
+                self._deny(method, record_target(url))
                 return
             host, port = parts.hostname, parts.port or 80
             via = _upstream_proxy("http", host)
