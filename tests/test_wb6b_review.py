@@ -3,6 +3,8 @@
 P1-WB6-1  an allowlist entry with a scheme matches that scheme only, with a port that port only;
           IP literals have no subdomains; CONNECT is allowed to 443 only, unless an entry names
           the port.
+P1-WB6-2  refusal records are scheme://host[:port]/path: never userinfo (account, password),
+          never the query string; the same for net_guard's records and origins.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from web_pilot import net_guard
 from web_pilot.site_gate import SiteGate, connect_allowed, is_site_allowed
 from web_pilot.testsite import FictionalTestSite
 
@@ -116,3 +119,52 @@ def test_a_bare_host_allows_no_tunnel_to_other_ports(site_b: FictionalTestSite) 
         reply = _raw(gate, f"CONNECT 127.0.0.1:{site_b.port} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         assert _status(reply) == 403
     assert site_b.access_log == []
+
+
+# --- P1-WB6-2 -----------------------------------------------------------------------------------
+
+USER = "alice-demo"
+PASSWORD = "Sekret-Pass-77"  # fictional
+
+
+def _no_creds(text: str) -> None:
+    assert USER not in text and PASSWORD not in text and "tok=" not in text, text
+
+
+@pytest.mark.parametrize(
+    ("request_line", "recorded"),
+    [
+        (
+            f"GET http://{USER}:{PASSWORD}@outside.invalid/secret?tok=xyz HTTP/1.1",
+            "http://outside.invalid/secret",
+        ),
+        (
+            f"GET http://{USER}:{PASSWORD}@outside.invalid:8080/s?tok=1 HTTP/1.1",
+            "http://outside.invalid:8080/s",
+        ),
+        (f"GET http://{USER}@[2001:db8::1]:8080/p?tok=1 HTTP/1.1", "http://[2001:db8::1]:8080/p"),
+        (f"CONNECT {USER}:{PASSWORD}@outside.invalid:443 HTTP/1.1", "https://outside.invalid"),
+        (
+            f"GET ftp://{USER}:{PASSWORD}@outside.invalid/f?tok=1 HTTP/1.1",
+            "ftp://outside.invalid/f",
+        ),
+    ],
+)
+def test_refusal_records_carry_no_userinfo(request_line: str, recorded: str) -> None:
+    with SiteGate(("127.0.0.1",)) as gate:
+        reply = _raw(gate, f"{request_line}\r\nHost: x\r\n\r\n".encode())
+        assert _status(reply) == 403
+        _no_creds(reply.decode("latin-1"))
+        targets = [b.target for b in gate.blocked]
+    assert targets == [recorded]
+    _no_creds(repr(targets))
+
+
+def test_net_guard_records_and_origins_carry_no_userinfo() -> None:
+    url = f"http://{USER}:{PASSWORD}@127.0.0.1:5555/api/login?tok=1"
+    assert net_guard._origin_of(url) == "http://127.0.0.1:5555"
+    assert net_guard._origin_of(f"http://{USER}@[::1]:8080/x") == "http://[::1]:8080"
+    policy = net_guard.LoginPolicy()
+    policy.refuse("POST", url, "write request outside a login step")
+    assert [b.target for b in policy.blocked] == ["http://127.0.0.1:5555/api/login"]
+    _no_creds(repr(policy.blocked))
