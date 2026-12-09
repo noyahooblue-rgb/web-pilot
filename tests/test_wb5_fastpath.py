@@ -404,19 +404,17 @@ def test_a_script_built_page_gives_the_browser_answer_after_fallback(
     assert res.status == "passed" and res.outputs["title"] == "脚本渲染标题"
 
 
-def test_a_redirect_out_of_the_allowlist_never_reaches_the_proxy_and_ends_like_the_browser(
+def test_a_redirect_out_of_the_allowlist_never_reaches_the_proxy_and_is_blocked(
     site: FictionalTestSite, tmp_path: Path, proxy: type[_Proxy]
 ) -> None:
     steps = [_goto("/redirect?to=http://outside.invalid/x"), _read("title", "h1")]
     inputs = {"base_url": site.base_url}
     res = run(_flow(steps), inputs, None, tmp_path / "r")
-    seen_by_fast_run = [u for u, _ in proxy.seen]
-    plain = run(_flow(steps, fast=None), inputs, None, tmp_path / "b")
-    # ruling #341: a fast-path block is final (no browser retry); the verdict matches the browser
+    # ruling #341: a fast-path block is final, there is no browser retry. (What a browser run
+    # ends with here depends on the platform's name resolution, so it is not compared.)
     assert res.fast_path == "blocked" and "allowlist" in res.error
     assert (res.status, res.reason) == ("blocked", ReasonCode.SITE_BLOCKED)
-    assert (res.status, res.reason) == (plain.status, plain.reason)
-    assert seen_by_fast_run == [f"{site.base_url}/redirect?to=http://outside.invalid/x"]
+    assert [u for u, _ in proxy.seen] == [f"{site.base_url}/redirect?to=http://outside.invalid/x"]
 
 
 def test_the_bench_knows_the_three_tiers() -> None:
