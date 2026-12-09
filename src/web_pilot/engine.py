@@ -380,6 +380,10 @@ def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
     return rows_out
 
 
+def _select_pool(pool: Any, *, headless: bool) -> Any:
+    return None
+
+
 def run(
     flow: FlowDefinition,
     inputs: dict[str, Any] | None,
@@ -398,6 +402,7 @@ def run(
     stop_before_confirm: bool = False,
     context_setup_hook: Callable[[BrowserContext, list[bool]], None] | None = None,
     evidence_screenshots: str | None = None,
+    pool: Any = None,
 ) -> RunResult:
     """Execute a validated FlowDefinition deterministically with zero model calls (W-03/W-04)."""
     shot_mode = resolve_screenshot_mode(

@@ -664,6 +664,7 @@ def heal_flow(
     max_heal_attempts: int = 2,
     max_model_calls: int = 4,
     now_fn: Callable[[], datetime] | None = None,
+    pool: Any = None,
 ) -> HealResult:
     """Trigger AI self-healing for a failed flow and emit a pending HealProposal (W-07).
 
