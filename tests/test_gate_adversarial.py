@@ -96,19 +96,26 @@ def test_workflow_secrets_key_is_rejected(tmp_path: Path, key: str) -> None:
 
 def test_workflow_secret_reference_in_a_shell_comment_still_counts(tmp_path: Path) -> None:
     # Expressions are expanded before the shell sees the script, comment or not.
-    wf = "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: |\n          # ${{ secrets.X }}\n          echo hi\n"
+    wf = (
+        "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n"
+        "      - run: |\n          # ${{ secrets.X }}\n          echo hi\n"
+    )
     _write(tmp_path, ".github/workflows/ci.yml", wf)
     assert "R9/CI" in _rules(tmp_path)
 
 
 def test_composite_action_secret_reference_is_rejected(tmp_path: Path) -> None:
-    _write(tmp_path, ".github/actions/x/action.yml", "runs:\n  using: composite\n  steps: []\n# ${{ secrets.A }}\n")
+    body = "runs:\n  using: composite\n  steps: []\n# ${{ secrets.A }}\n"
+    _write(tmp_path, ".github/actions/x/action.yml", body)
     assert "R9/CI" in _rules(tmp_path)
 
 
 @pytest.mark.parametrize(
     "line",
-    ["on:\n  pull_request_target:\n    branches: [main]\n", "jobs:\n  j:\n    runs-on: [self-hosted, linux]\n"],
+    [
+        "on:\n  pull_request_target:\n    branches: [main]\n",
+        "jobs:\n  j:\n    runs-on: [self-hosted, linux]\n",
+    ],
 )
 def test_fork_exposed_workflow_constructs_are_rejected(tmp_path: Path, line: str) -> None:
     _write(tmp_path, ".github/workflows/ci.yml", line)
