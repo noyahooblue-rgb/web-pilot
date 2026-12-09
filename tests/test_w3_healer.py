@@ -8,13 +8,15 @@ from typing import Any
 
 import pytest
 import yaml
+from playwright.sync_api import sync_playwright
 
 from web_pilot.credentials import DictCredentialProvider
-from web_pilot.engine import ReasonCode, run
+from web_pilot.engine import ReasonCode, _launch_chromium, run
 from web_pilot.fake_model import FakeModelServer, make_tool_turn
 from web_pilot.flow import load_flow
 from web_pilot.healer import accept_proposal, heal_flow, reject_proposal
 from web_pilot.llm import ModelConfig, ModelNotConfiguredError
+from web_pilot.snapshot import capture_page_snapshot
 from web_pilot.testsite.server import DEFAULT_DEMO_PASS, DEFAULT_DEMO_USER, FictionalTestSite
 
 
@@ -392,6 +394,16 @@ def test_heal_modal_overlay_inserts_close_step_and_replays_after_accept(tmp_path
         assert failed.failed_step_id in {"fill_env", "click_execute"}
         assert _count_job_writes(site) == 0
 
+        with sync_playwright() as pw:
+            browser = _launch_chromium(pw, headless=True)
+            try:
+                probe = browser.new_page()
+                probe.goto(f"{site.base_url}/form")
+                snap = capture_page_snapshot(probe)
+            finally:
+                browser.close()
+        close_id = next(e.ref_id for e in snap.elements if "关闭公告" in e.name)
+
         turns = [
             make_tool_turn(
                 "propose_patch",
@@ -401,7 +413,7 @@ def test_heal_modal_overlay_inserts_close_step_and_replays_after_accept(tmp_path
                             "id": "dismiss_modal",
                             "intent": "关闭页面遮罩提示弹窗",
                             "action": "click",
-                            "target": [{"strategy": "css", "value": "#btn-close-overlay"}],
+                            "element_id": close_id,  # write flow: must come from the snapshot
                         }
                     ],
                     "rationale": "页面新增公告遮罩弹窗，先点击非危险关闭按钮再执行",

@@ -118,12 +118,50 @@ def _is_allowed_ip(ip_str: str) -> bool:
     return any(addr in net for net in ALLOWED_IPV4_NETS)
 
 
+def read_for_scan(path: Path) -> tuple[str | None, str | None]:
+    """(text, finding) for a file the gate has to judge. Never silently skips a file.
+
+    UTF-8 (with or without BOM) is the normal case and has no finding. Anything else is still
+    decoded so that its rules are applied, and is reported as a finding of its own: UTF-16/32
+    with a BOM, GB18030/GBK, or text with NUL bytes (UTF-16 without a BOM). A file that no
+    decoder understands is returned as (None, finding): that is a failure, not a pass.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"file cannot be read: {exc.__class__.__name__}"
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = None
+    if text is not None:
+        if "\x00" in text:
+            return text.replace("\x00", ""), "text file contains NUL bytes (UTF-16 without a BOM?)"
+        return text, None
+    for bom, codec in (
+        (b"\xff\xfe\x00\x00", "utf-32"),
+        (b"\x00\x00\xfe\xff", "utf-32"),
+        (b"\xff\xfe", "utf-16"),
+        (b"\xfe\xff", "utf-16"),
+    ):
+        if raw.startswith(bom):
+            try:
+                return raw.decode(codec), f"file is {codec.upper()} encoded, not UTF-8"
+            except UnicodeDecodeError:
+                break
+    try:
+        return raw.decode("gb18030"), "file is not UTF-8 (decoded as GB18030)"
+    except UnicodeDecodeError:
+        return None, "file cannot be decoded (not UTF-8, UTF-16/32 or GB18030)"
+
+
 def scan_file(path: Path, rel_path: str) -> list[GateViolation]:
     """Scan a single text file for R1/R2/R4/R9 violations."""
     violations: list[GateViolation] = []
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    text, finding = read_for_scan(path)
+    if finding is not None:
+        violations.append(GateViolation("R-GATE", rel_path, 0, finding))
+    if text is None:
         return violations
 
     is_yaml_or_flow = path.suffix.lower() in {".yaml", ".yml"}
@@ -224,11 +262,9 @@ def scan_directory(root: Path) -> list[GateViolation]:
         rel = rel_path_obj.as_posix()
         violations.extend(scan_file(path, rel))
         if _is_workflow_path(rel):
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-            violations.extend(scan_workflow(text, rel))
+            text, _finding = read_for_scan(path)  # a finding was already reported above
+            if text is not None:
+                violations.extend(scan_workflow(text, rel))
     return violations
 
 

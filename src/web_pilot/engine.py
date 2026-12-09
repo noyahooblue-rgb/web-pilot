@@ -913,9 +913,11 @@ def _execute_step(
                     page.wait_for_load_state("domcontentloaded", timeout=min(step_timeout, 3000))
                 except Exception:
                     pass
-                stopped = _stop_if_human_needed()
-                if stopped is not None:
-                    return stopped
+            # Always: a second factor or captcha can open in place, on the same URL, with no
+            # `expect` on the step. The check is one round trip.
+            stopped = _stop_if_human_needed()
+            if stopped is not None:
+                return stopped
 
         elif step.action == "fill":
             loc, idx = _resolve_locator(page, step.target)

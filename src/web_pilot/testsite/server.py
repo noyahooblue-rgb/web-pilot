@@ -250,6 +250,19 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/same-url-2fa":
+                # A click that opens a second-factor box on the SAME url, without navigating (WB3c).
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body>"
+                    "<h1>虚构站内验证页</h1>"
+                    "<button type='button' id='open-mfa' "
+                    "onclick=\"document.getElementById('mfa').style.display='block'\">继续</button>"
+                    "<div id='mfa' data-hitl='2fa' style='display:none'>"
+                    "<input name='otp_code' />请输入动态口令</div>"
+                    "</body></html>"
+                )
+                return
+
             if path == "/external-link":
                 ext_target = qs.get("to", ["https://outside.example.invalid/landing"])[0]
                 self._send_html(
