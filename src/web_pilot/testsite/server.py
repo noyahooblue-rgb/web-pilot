@@ -190,7 +190,9 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                     if page < 3
                     else ""
                 )
-                form_link_text = "前往表单页 »" if state.mutations.link_label_tweak else "前往表单页"
+                form_link_text = "前往表单页"
+                if state.mutations.link_label_tweak:
+                    form_link_text += " »"
                 self._send_html(
                     "<!doctype html><html lang='zh-CN'><body>"
                     f"<h1>虚构清单列表（第 {page} 页）</h1>"
