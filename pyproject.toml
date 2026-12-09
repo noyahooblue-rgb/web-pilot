@@ -16,6 +16,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+fast = [
+    "lxml==6.2.1",
+    "cssselect==1.6.0",
+]
 workbench = [
     "fastapi>=0.92.0",
     "uvicorn>=0.17.6",
@@ -28,6 +32,8 @@ dev = [
     "fastapi>=0.92.0",
     "uvicorn>=0.17.6",
     "httpx>=0.23.0",
+    "lxml==6.2.1",
+    "cssselect==1.6.0",
 ]
 
 [project.scripts]
@@ -52,7 +58,7 @@ no_implicit_optional = true
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["jsonschema.*", "playwright.*", "cryptography.*", "uvicorn.*"]
+module = ["jsonschema.*", "playwright.*", "cryptography.*", "uvicorn.*", "lxml.*", "cssselect.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

@@ -270,7 +270,7 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
             if path == "/redirect":
                 # 302 to any target, used to prove that redirects are checked hop by hop (WB5).
                 self.send_response(302)
-                self.send_header("Location", qs.get("to", ["/list"])[0])
+                self.send_header("Location", qs.get("to", ["/redirect"])[0])
                 self.end_headers()
                 return
 

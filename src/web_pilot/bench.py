@@ -63,7 +63,88 @@ def _scenario_gate_scan(samples: int) -> list[BenchRow]:
     ]
 
 
-SCENARIOS: dict[str, Scenario] = {"gate_scan": _scenario_gate_scan}
+def _replay_flow(fast: bool) -> object:
+    from web_pilot.flow import validate_flow_data
+
+    data: dict[str, object] = {
+        "name": "bench-replay",
+        "version": 1,
+        "level": "readonly",
+        "sites": ["127.0.0.1"],
+        "inputs": {"base_url": "string"},
+        "outputs": {"title": "{steps.title.out}", "table": "{steps.rows.out}"},
+        "steps": [
+            {"id": "g", "intent": "open", "action": "goto", "url": "{input.base_url}/list"},
+            {
+                "id": "title",
+                "intent": "heading",
+                "action": "read_text",
+                "target": [{"strategy": "css", "value": "h1"}],
+            },
+            {
+                "id": "rows",
+                "intent": "table",
+                "action": "read_table",
+                "target": [{"strategy": "css", "value": "#items-table"}],
+            },
+        ],
+    }
+    if fast:
+        data["fast_path"] = "http"
+    return validate_flow_data(data)
+
+
+def _replay_scenario(item: str, *, fast: bool, pooled: bool) -> Scenario:
+    """Replay one small readonly flow against the fictional test site.
+
+    The test site is started before timing, so its start-up is not part of any tier. The three
+    tiers (cold browser, resident pool, HTTP) differ only in how the flow reaches the page.
+    """
+
+    def scenario(samples: int) -> list[BenchRow]:
+        import tempfile
+
+        from web_pilot.engine import run
+        from web_pilot.flow import FlowDefinition
+        from web_pilot.pool import BrowserPool
+        from web_pilot.testsite import FictionalTestSite
+
+        flow = _replay_flow(fast)
+        assert isinstance(flow, FlowDefinition)
+        pool = BrowserPool() if pooled else None
+        with FictionalTestSite() as site, tempfile.TemporaryDirectory() as td:
+            counter = [0]
+
+            def one() -> None:
+                counter[0] += 1
+                res = run(
+                    flow,
+                    {"base_url": site.base_url},
+                    None,
+                    Path(td) / f"r{counter[0]}",
+                    pool=pool,
+                    evidence_screenshots="key",
+                )
+                if res.status != "passed":
+                    raise RuntimeError(f"bench flow did not pass: {res.error}")
+                if fast and res.fast_path != "http":
+                    raise RuntimeError(f"fast path fell back: {res.fast_path_fallback_reason}")
+
+            try:
+                return [measure(item, one, samples=samples)]
+            finally:
+                if pool is not None:
+                    pool.close()
+
+    return scenario
+
+
+SCENARIOS: dict[str, Scenario] = {
+    "gate_scan": _scenario_gate_scan,
+    "replay_cold": _replay_scenario("replay, cold browser (ms)", fast=False, pooled=False),
+    "replay_pool": _replay_scenario("replay, resident browser pool (ms)", fast=False, pooled=True),
+    "replay_http": _replay_scenario("replay, HTTP fast path (ms)", fast=True, pooled=False),
+}
 
 
 def save(path: Path, rows: list[BenchRow]) -> None:

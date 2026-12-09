@@ -28,6 +28,13 @@
 - 它只能改失败步骤的定位候选，不能改动作、取值、地址；写流程和带 `confirm: human` 的步骤不使用。阈值可以调高，不能低于默认值（调低会直接报错）。
 - 结果走和模型提案完全相同的字段白名单、危险词检查、无写网络守卫下的验证跑，生成待审提案；必须人工在工作台采纳，绝不自动采纳。审阅页和列表都显示 `source=heuristic` 和相似度。`heal_flow(heuristic=False)` 可关闭。
 
+## HTTP 快速通道（可选）
+- 流程文件写 `fast_path: http` 才启用，不做自动探测。只允许只读流程，且全部步骤是 `goto`、`read_text`、`read_table`（目标只用 CSS，不带翻页）。加载时就检查，不合格直接报错，不会悄悄降级。
+- 需要可选依赖：`pip install "web-pilot[fast]"`（`lxml` + `cssselect`，版本固定；`requirements-fast.txt` 带 Linux 与 Windows 轮子的哈希，可用 `pip install --require-hashes -r requirements-fast.txt` 装到离线环境）。没装时，写了 `fast_path` 的流程加载即报明确错误，其他流程不受影响。
+- 客户端只有 `get`；重定向手动跟随，最多 5 跳，每一跳在发出请求前先查站点白名单；路径和查询串里有危险词不发；遵守本机 `HTTP(S)_PROXY` / `NO_PROXY`（因为只对白名单内的地址发请求，代理也只会看到白名单站点）；Cookie 来自内存里解密的 storageState，按域名、路径、secure、过期时间过滤；响应体上限 5 MiB。
+- 任何不能和浏览器答得一样的情况都会让整个流程回到浏览器重跑，原因记在结果的 `fast_path_fallback_reason`：非 2xx、内容类型不是 HTML、页面出现二次验证/扫码/验证码标记、登录页、目标找不到或匹配多个、页面几乎没有文字或根容器为空（内容由脚本生成）、目标里有块级内容（文字依赖版面）、`expect.visible/hidden`。
+- `python -m web_pilot.bench --scenario replay_cold --scenario replay_pool --scenario replay_http` 在同一个测试站点上分三档测同一个小流程（冷启动浏览器、常驻池、HTTP）。
+
 ## 常驻浏览器池
 - `BrowserPool`（`web_pilot.pool`）默认不启用；把它作为 `pool=` 传给 `run` 或 `heal_flow` 才会用。池里只有一个无头 Chromium 进程，每次运行仍然新建自己的 BrowserContext（Cookie、storageState、网络守卫、登录和人工窗口都挂在 context 上，运行结束即关），所以前一次运行的任何状态都不会带到下一次。
 - 需要有人在窗口前操作的运行（二次验证、扫码、调试）不用池，直接启动可见浏览器。

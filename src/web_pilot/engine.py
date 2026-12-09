@@ -29,6 +29,7 @@ from web_pilot.evidence import (
     wants_after,
     wants_before,
 )
+from web_pilot.fastpath import FastPathBlocked, FastPathFallback, run_fast
 from web_pilot.flow import (
     FlowDefinition,
     FlowStep,
@@ -474,6 +475,33 @@ def run(
             )
         steps_to_run = steps_to_run[ids.index(start_step_id) :]
 
+    # Opt-in HTTP fast path: readonly flows only (checked when the flow was loaded). Whatever it
+    # cannot answer exactly as the browser would sends the WHOLE flow to the browser below.
+    fast_state = "off"
+    fast_reason = ""
+    if (
+        flow.fast_path == "http"
+        and flow.level == "readonly"
+        and start_step_id is None
+        and not stop_before_confirm
+    ):
+        cookies = list((loaded_state or {}).get("cookies") or [])
+        try:
+            fast_evidence, fast_outputs = run_fast(
+                flow, steps_to_run, run_inputs, step_outputs, creds, secrets, cookies
+            )
+        except (FastPathFallback, FastPathBlocked) as exc:
+            fast_state, fast_reason = "fallback", str(exc)
+        else:
+            return RunResult(
+                status="passed",
+                reason=ReasonCode.OK,
+                outputs=_collect_flow_outputs(flow, run_inputs, fast_outputs, creds),
+                steps=fast_evidence,
+                model_calls=0,
+                fast_path="http",
+            )
+
     with browser_session(pool, headless=headless) as browser:
         ctx_kwargs: dict[str, Any] = {"accept_downloads": True}
         if loaded_state is not None:
@@ -550,6 +578,8 @@ def run(
                         failed_step_id=step.id,
                         error=step_ev.error,
                         model_calls=0,
+                        fast_path=fast_state,
+                        fast_path_fallback_reason=fast_reason,
                     )
                 if step_ev.output is not None:
                     step_outputs[step.id] = step_ev.output
@@ -568,6 +598,8 @@ def run(
         outputs=_collect_flow_outputs(flow, run_inputs, step_outputs, creds),
         steps=evidence_list,
         model_calls=0,
+        fast_path=fast_state,
+        fast_path_fallback_reason=fast_reason,
     )
 
 

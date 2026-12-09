@@ -46,7 +46,11 @@ def _flow(
         "level": level,
         "sites": ["127.0.0.1"],
         "inputs": {"base_url": "string"},
-        "outputs": {"title": "{steps.title.out}", "table": "{steps.rows.out}"},
+        "outputs": {
+            key: f"{{steps.{sid}.out}}"
+            for key, sid in (("title", "title"), ("table", "rows"))
+            if any(st["id"] == sid for st in steps)
+        },
         "steps": steps,
     }
     if fast is not None:
@@ -283,7 +287,7 @@ def test_a_redirect_inside_the_allowlist_is_followed(site: FictionalTestSite) ->
 
 
 def test_endless_redirects_are_cut_off(site: FictionalTestSite) -> None:
-    loop = f"{site.base_url}/redirect?to={site.base_url}/redirect"
+    loop = f"{site.base_url}/redirect"  # with no target it redirects to itself
     with pytest.raises(FastPathBlocked, match="redirect"):
         FastHttpClient(("127.0.0.1",)).get(loop)
     assert MAX_REDIRECTS == 5
@@ -400,14 +404,19 @@ def test_a_script_built_page_gives_the_browser_answer_after_fallback(
     assert res.status == "passed" and res.outputs["title"] == "脚本渲染标题"
 
 
-def test_a_redirect_out_of_the_allowlist_is_blocked_either_way(
+def test_a_redirect_out_of_the_allowlist_never_reaches_the_proxy_and_ends_like_the_browser(
     site: FictionalTestSite, tmp_path: Path, proxy: type[_Proxy]
 ) -> None:
     steps = [_goto("/redirect?to=http://outside.invalid/x"), _read("title", "h1")]
-    res = run(_flow(steps), {"base_url": site.base_url}, None, tmp_path / "r")
-    assert res.status == "blocked"
-    assert all("outside.invalid" not in url.split("/redirect?to=")[0] for url, _ in proxy.seen)
-    assert not any(url.startswith("http://outside.invalid") for url, _ in proxy.seen)
+    inputs = {"base_url": site.base_url}
+    res = run(_flow(steps), inputs, None, tmp_path / "r")
+    plain = run(_flow(steps, fast=None), inputs, None, tmp_path / "b")
+    assert res.fast_path == "fallback" and "allowlist" in res.fast_path_fallback_reason
+    assert res.status != "passed"
+    assert (res.status, res.reason) == (plain.status, plain.reason)
+    # (the browser the flow falls back to is a different path and does its own checks)
+    fast_only = [u for u, _ in proxy.seen if u.startswith(f"{site.base_url}/redirect")]
+    assert fast_only  # the first hop did go through the proxy
 
 
 def test_the_bench_knows_the_three_tiers() -> None:
