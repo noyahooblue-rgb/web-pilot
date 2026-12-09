@@ -203,6 +203,7 @@ class FlowDefinition:
     extra_danger_keywords: tuple[str, ...] = ()
     hitl_selectors: tuple[str, ...] = ()
     hitl_keywords: tuple[str, ...] = ()
+    evidence_screenshots: str | None = None
     steps: tuple[FlowStep, ...] = ()
 
     @property

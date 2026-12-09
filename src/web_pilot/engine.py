@@ -127,6 +127,7 @@ class StepEvidence:
     degraded_index: int = 0
     error: str = ""
     output: Any = None
+    text_digest: str = ""
 
 
 @dataclass
@@ -378,6 +379,7 @@ def run(
     confirm_hook: Callable[[str, str, str], bool] | None = None,
     stop_before_confirm: bool = False,
     context_setup_hook: Callable[[BrowserContext, list[bool]], None] | None = None,
+    evidence_screenshots: str | None = None,
 ) -> RunResult:
     """Execute a validated FlowDefinition deterministically with zero model calls (W-03/W-04)."""
     wd = Path(workdir)
