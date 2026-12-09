@@ -5,11 +5,17 @@ P1-WB6-1  an allowlist entry with a scheme matches that scheme only, with a port
           the port.
 P1-WB6-2  refusal records are scheme://host[:port]/path: never userinfo (account, password),
           never the query string; the same for net_guard's records and origins.
+P1-WB6-3  a request whose body framing is ambiguous or broken is answered 400 and never reaches
+          the upstream: Content-Length together with Transfer-Encoding, several different
+          Content-Length values, a Content-Length that is not a number, a Transfer-Encoding
+          other than chunked, a chunk size that is not hex.
 """
 
 from __future__ import annotations
 
 import socket
+import threading
+import time
 from collections.abc import Iterator
 
 import pytest
@@ -168,3 +174,110 @@ def test_net_guard_records_and_origins_carry_no_userinfo() -> None:
     policy.refuse("POST", url, "write request outside a login step")
     assert [b.target for b in policy.blocked] == ["http://127.0.0.1:5555/api/login"]
     _no_creds(repr(policy.blocked))
+
+
+# --- P1-WB6-3 -----------------------------------------------------------------------------------
+
+
+class _RawUpstream:
+    """Accepts connections, records the raw bytes of each request, answers 200."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.requests: list[bytes] = []
+        self._stop = False
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        self.sock.settimeout(0.2)
+        while not self._stop:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(0.5)
+                data = b""
+                try:
+                    while True:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                except OSError:
+                    pass
+                self.requests.append(data)
+                try:
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    )
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._stop = True
+        self.sock.close()
+
+
+@pytest.fixture()
+def upstream() -> Iterator[_RawUpstream]:
+    u = _RawUpstream()
+    yield u
+    u.close()
+
+
+def _post(upstream: _RawUpstream, headers: str, body: bytes) -> tuple[int, list[bytes]]:
+    with SiteGate(("127.0.0.1",)) as gate:
+        head = f"POST http://127.0.0.1:{upstream.port}/form HTTP/1.1\r\nHost: x\r\n{headers}\r\n"
+        reply = _raw(gate, head.encode() + body)
+    time.sleep(0.7)  # let the upstream finish recording whatever reached it
+    return _status(reply), [r for r in upstream.requests if r]
+
+
+@pytest.mark.parametrize(
+    ("headers", "body"),
+    [
+        (
+            "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n",
+            b"0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n",
+        ),
+        ("Transfer-Encoding: chunked\r\nContent-Length: 30\r\n", b"0\r\n\r\n"),
+        ("Content-Length: 4\r\nContent-Length: 5\r\n", b"abcde"),
+        ("Content-Length: 4, 5\r\n", b"abcde"),
+        ("Content-Length: abc\r\n", b"abcd"),
+        ("Content-Length: -1\r\n", b"abcd"),
+        ("Content-Length: +4\r\n", b"abcd"),
+        ("Transfer-Encoding: identity\r\n", b"abcd"),
+        ("Transfer-Encoding: chunked, identity\r\n", b"0\r\n\r\n"),
+        ("Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n", b"0\r\n\r\n"),
+    ],
+)
+def test_ambiguous_framing_is_400_and_never_forwarded(
+    upstream: _RawUpstream, headers: str, body: bytes
+) -> None:
+    status, reached = _post(upstream, headers, body)
+    assert status == 400
+    assert reached == []
+
+
+@pytest.mark.parametrize("size_line", [b"zz\r\n", b"\r\n", b"4;x=\xff\xff\r\n" + b"9" * 70000])
+def test_a_broken_chunk_size_is_400(upstream: _RawUpstream, size_line: bytes) -> None:
+    status, reached = _post(
+        upstream, "Transfer-Encoding: chunked\r\n", size_line + b"abcd\r\n0\r\n\r\n"
+    )
+    assert status == 400
+    for raw in reached:  # the headers may have gone out; no complete request ever did
+        assert not raw.endswith(b"0\r\n\r\n")
+
+
+def test_well_formed_bodies_still_go_through(upstream: _RawUpstream) -> None:
+    status, reached = _post(upstream, "Content-Length: 4\r\nContent-Length: 4\r\n", b"abcd")
+    assert status == 200
+    assert reached and reached[-1].count(b"Content-Length:") == 1 and reached[-1].endswith(b"abcd")
+    upstream.requests.clear()
+    status, reached = _post(upstream, "Transfer-Encoding: chunked\r\n", b"4\r\nabcd\r\n0\r\n\r\n")
+    assert status == 200
+    assert reached and reached[-1].endswith(b"4\r\nabcd\r\n0\r\n\r\n")
