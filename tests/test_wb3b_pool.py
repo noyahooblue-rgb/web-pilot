@@ -385,7 +385,12 @@ def test_an_external_source_is_asked_again_when_its_browser_is_gone() -> None:
 def test_heal_uses_the_pool_for_capture_verification_and_replays(
     pool: BrowserPool, tmp_path: Path
 ) -> None:
-    from test_w3_healer import _count_job_writes, _make_write_form_flow_dict, _write_flow_yaml
+    from test_w3_healer import (
+        _count_job_writes,
+        _demo_creds,
+        _make_write_form_flow_dict,
+        _write_flow_yaml,
+    )
 
     with FictionalTestSite() as site:
         site.set_mutations(button_rename=True)
@@ -395,7 +400,7 @@ def test_heal_uses_the_pool_for_capture_verification_and_replays(
                 [{"strategy": "role", "role": "button", "name": "执行", "exact": True}]
             ),
         )
-        creds = _creds()
+        creds = _demo_creds()
         inputs = {"base_url": site.base_url, "env_name": "DEMO-SIT"}
         failed = run(
             load_flow(flow_path),
@@ -428,7 +433,7 @@ def test_heal_uses_the_pool_for_capture_verification_and_replays(
                 failed_run=failed,
                 pool=pool,
             )
-        assert hres.status == "proposal_ready"
+        assert hres.status == "proposal_ready", (hres.message, hres.status)
         assert hres.proposal is not None
         assert hres.proposal.verification_status == "passed"
         assert _count_job_writes(site) == 0

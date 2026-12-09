@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from playwright.sync_api import BrowserContext, Page, sync_playwright
+from playwright.sync_api import BrowserContext, Page
 
 from web_pilot.credentials import CredentialProvider, collect_secrets
 from web_pilot.engine import (
@@ -20,8 +20,8 @@ from web_pilot.engine import (
     RunResult,
     _execute_step,
     _is_site_allowed,
-    _launch_chromium,
     _resolve_locator,
+    browser_session,
     run,
 )
 from web_pilot.evidence import take_screenshot
@@ -252,6 +252,7 @@ def _capture_failure_state(
     timeout_ms: int,
     max_snapshot_chars: int,
     secrets: list[str],
+    pool: Any = None,
 ) -> tuple[PageSnapshot | None, str | None, str]:
     """Replay strictly read-only up to failed_step_id and capture snapshot + numbered screenshot."""
     ev_dir = workdir / "evidence"
@@ -260,8 +261,7 @@ def _capture_failure_state(
     dl_dir.mkdir(parents=True, exist_ok=True)
 
     step_outputs: dict[str, Any] = {}
-    with sync_playwright() as pw:
-        browser = _launch_chromium(pw, headless=headless)
+    with browser_session(pool, headless=headless) as browser:
         context: BrowserContext = browser.new_context(accept_downloads=True)
         in_login_step = [False]
         _install_no_write_route_guard(context, in_login_step)
@@ -318,8 +318,10 @@ def _capture_failure_state(
             )
             return snap, before_name, ""
         finally:
-            context.close()
-            browser.close()
+            try:
+                context.close()
+            except Exception:
+                pass
 
 
 def _verify_write_flow_safe(
@@ -332,6 +334,7 @@ def _verify_write_flow_safe(
     timeout_ms: int,
     secrets: list[str],
     healed_step_id: str,
+    pool: Any = None,
 ) -> tuple[bool, str, str | None]:
     """Verify a patched write flow up to the first write step without executing any write step."""
     ev_dir = workdir / "evidence"
@@ -340,8 +343,7 @@ def _verify_write_flow_safe(
     dl_dir.mkdir(parents=True, exist_ok=True)
 
     step_outputs: dict[str, Any] = {}
-    with sync_playwright() as pw:
-        browser = _launch_chromium(pw, headless=headless)
+    with browser_session(pool, headless=headless) as browser:
         context: BrowserContext = browser.new_context(accept_downloads=True)
         in_login_step = [False]
         _install_no_write_route_guard(context, in_login_step)
@@ -416,8 +418,10 @@ def _verify_write_flow_safe(
                 after_name = None
             return True, "write flow verified cleanly (no write step reached)", after_name
         finally:
-            context.close()
-            browser.close()
+            try:
+                context.close()
+            except Exception:
+                pass
 
 
 def _build_step_context(flow: FlowDefinition, failed_step_id: str) -> dict[str, Any]:
@@ -707,6 +711,7 @@ def heal_flow(
                 headless=headless,
                 timeout_ms=timeout_ms,
                 evidence_screenshots="all",
+                pool=pool,
             )
         else:
             # For write flows without a prior failed_run, run safe check stopping before writes
@@ -719,6 +724,7 @@ def heal_flow(
                 timeout_ms=timeout_ms,
                 stop_before_confirm=True,
                 evidence_screenshots="all",
+                pool=pool,
             )
 
     if failed_run.status == "passed":
@@ -757,6 +763,7 @@ def heal_flow(
         timeout_ms=timeout_ms,
         max_snapshot_chars=model_config.max_snapshot_chars,
         secrets=secrets,
+        pool=pool,
     )
     if snap is None:
         return HealResult(
@@ -887,6 +894,7 @@ def heal_flow(
                 timeout_ms=timeout_ms,
                 context_setup_hook=_install_no_write_route_guard,
                 evidence_screenshots="all",
+                pool=pool,
             )
             verified = v_res.status == "passed"
             v_note = (
@@ -913,6 +921,7 @@ def heal_flow(
                 timeout_ms=timeout_ms,
                 secrets=secrets,
                 healed_step_id=failed_step_id,
+                pool=pool,
             )
 
         if not verified:

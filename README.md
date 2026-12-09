@@ -23,6 +23,12 @@
 - `none` 只用于基准测试：写流程加载即拒绝，只读流程启动时记警告日志。
 - 所有截图都经过同一处理：密码框和内容含已知凭据的输入框先涂成纯黑再截图，截图完成后恢复页面。
 
+## 常驻浏览器池
+- `BrowserPool`（`web_pilot.pool`）默认不启用；把它作为 `pool=` 传给 `run` 或 `heal_flow` 才会用。池里只有一个无头 Chromium 进程，每次运行仍然新建自己的 BrowserContext（Cookie、storageState、网络守卫、登录和人工窗口都挂在 context 上，运行结束即关），所以前一次运行的任何状态都不会带到下一次。
+- 需要有人在窗口前操作的运行（二次验证、扫码、调试）不用池，直接启动可见浏览器。
+- 并发上限默认 2，超过立即报 `PoolBusyError`；空闲 10 分钟后由 `reap()` 关闭（没有后台线程，调用方在自己的循环里调用）；浏览器断开会在下次借用时重建；进程退出时自动清理。池只能在第一次使用它的线程里使用，换线程会报 `PoolThreadError`。
+- `browser_source` 参数可注入外部提供的浏览器（例如在操作员桌面会话里运行的浏览器）。池不会关闭它，只在它断开后重新向 `browser_source` 要。
+
 ## 静态门禁与度量
 - `python -m web_pilot.gate .` 在没有安装 Playwright 的机器上也能运行。门禁没有任何豁免机制（没有注释标记、没有文件或目录白名单），门禁自身的源码和 `.github/` 下的工作流同样被扫描；工作流里出现 `secrets` 引用、`pull_request_target` 或 `self-hosted` 即失败。
 - `python -m web_pilot.bench` 是度量脚手架：`--list` 列出场景，`--out` 保存一次运行，`--compare 前.json 后.json` 输出前后对照表。

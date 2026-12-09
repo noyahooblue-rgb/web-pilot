@@ -8,7 +8,8 @@ import re
 import shutil
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -42,6 +43,7 @@ from web_pilot.net_guard import (
     install_readonly_guard,
     open_human_window,
     open_login_window,
+    policy_for,
 )
 from web_pilot.sanitize import sanitize_error, scrub_secrets
 
@@ -381,7 +383,34 @@ def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
 
 
 def _select_pool(pool: Any, *, headless: bool) -> Any:
+    """The pool to use for this run, or None for a cold start.
+
+    A pool only serves runs of its own kind: a visible window (a person at a second factor, QR
+    code or debug session) never comes out of the headless pool.
+    """
+    if pool is not None and pool.usable_for(headless):
+        return pool
     return None
+
+
+@contextmanager
+def browser_session(pool: Any, *, headless: bool) -> Iterator[Browser]:
+    """A browser for one run: from the pool when it fits, otherwise started (and closed) here.
+
+    The browser is shared, the context is not: callers create their own context from it and
+    close it in their own ``finally``.
+    """
+    chosen = _select_pool(pool, headless=headless)
+    if chosen is not None:
+        with chosen.lease() as browser:
+            yield browser
+        return
+    with sync_playwright() as pw:
+        browser = _launch_chromium(pw, headless=headless)
+        try:
+            yield browser
+        finally:
+            browser.close()
 
 
 def run(
@@ -443,8 +472,7 @@ def run(
             )
         steps_to_run = steps_to_run[ids.index(start_step_id) :]
 
-    with sync_playwright() as pw:
-        browser = _launch_chromium(pw, headless=headless)
+    with browser_session(pool, headless=headless) as browser:
         ctx_kwargs: dict[str, Any] = {"accept_downloads": True}
         if loaded_state is not None:
             ctx_kwargs["storage_state"] = loaded_state
@@ -453,6 +481,9 @@ def run(
         if flow.level == "readonly":
             # S4 network-level readonly fallback (shared implementation, see net_guard).
             install_readonly_guard(context, in_login_step)
+            if policy_for(context) is None:
+                context.close()
+                raise RuntimeError("network guard is not installed on the run's context")
         if context_setup_hook is not None:
             context_setup_hook(context, in_login_step)
 
@@ -523,8 +554,11 @@ def run(
                     if step.output_key:
                         step_outputs[step.output_key] = step_ev.output
         finally:
-            context.close()
-            browser.close()
+            try:
+                context.close()
+            except Exception:
+                # a browser that died under the run: the run's own error is the one to report
+                pass
 
     return RunResult(
         status="passed",
