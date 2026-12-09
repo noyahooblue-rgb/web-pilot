@@ -267,6 +267,33 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/redirect":
+                # 302 to any target, used to prove that redirects are checked hop by hop (WB5).
+                self.send_response(302)
+                self.send_header("Location", qs.get("to", ["/redirect"])[0])
+                self.end_headers()
+                return
+
+            if path == "/js-page":
+                # Content that only exists after a script ran: an HTTP fetch cannot see it (WB5).
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body><div id='app'></div>"
+                    "<noscript>请启用脚本</noscript>"
+                    "<script>document.getElementById('app').innerHTML="
+                    "'<h1>脚本渲染标题</h1><p>这一段文字只在脚本运行之后才存在于页面里。</p>';</script>"
+                    "</body></html>"
+                )
+                return
+
+            if path == "/plain":
+                raw = b"just text, not a page"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             if path == "/external-link":
                 ext_target = qs.get("to", ["https://outside.example.invalid/landing"])[0]
                 self._send_html(

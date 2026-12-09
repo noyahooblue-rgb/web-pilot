@@ -80,6 +80,7 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
             "items": {"type": "string", "minLength": 1},
         },
         "evidence_screenshots": {"type": "string", "enum": ["all", "key", "none"]},
+        "fast_path": {"type": "string", "enum": ["http"]},
         "steps": {
             "type": "array",
             "minItems": 1,
@@ -208,6 +209,7 @@ class FlowDefinition:
     hitl_selectors: tuple[str, ...] = ()
     hitl_keywords: tuple[str, ...] = ()
     evidence_screenshots: str | None = None
+    fast_path: str | None = None
     steps: tuple[FlowStep, ...] = ()
 
     @property
@@ -231,6 +233,46 @@ def matches_danger_keyword(
         if kw.lower() in low:
             return kw
     return None
+
+
+def _fast_path_installed() -> bool:
+    try:
+        import cssselect  # noqa: F401
+        import lxml.html  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+_FAST_PATH_ACTIONS = frozenset({"goto", "read_text", "read_table"})
+
+
+def _validate_fast_path(level: str, steps: list[FlowStep]) -> None:
+    """fast_path: http is only for readonly flows made of goto/read steps with CSS targets."""
+    if level != "readonly":
+        raise FlowValidationError("fast_path is only allowed in readonly flows")
+    if not _fast_path_installed():
+        raise FlowValidationError(
+            "fast_path needs the optional packages lxml and cssselect "
+            "(pip install 'web-pilot[fast]'); they are not installed"
+        )
+    for st in steps:
+        if st.action not in _FAST_PATH_ACTIONS:
+            raise FlowValidationError(
+                f"fast_path: step '{st.id}' uses action '{st.action}'; "
+                "only goto, read_text and read_table qualify",
+                step_id=st.id,
+            )
+        if st.action != "goto":
+            if not st.target or any(c.strategy != "css" for c in st.target):
+                raise FlowValidationError(
+                    f"fast_path: step '{st.id}' must locate its target with CSS only",
+                    step_id=st.id,
+                )
+            if st.next_target:
+                raise FlowValidationError(
+                    f"fast_path: step '{st.id}' paginates, which needs a browser", step_id=st.id
+                )
 
 
 _LOGIN_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$")
@@ -495,6 +537,10 @@ def validate_flow_data(data: Any) -> FlowDefinition:
             prior_steps=seen_ids,
         )
 
+    fast_path = str(data["fast_path"]) if data.get("fast_path") else None
+    if fast_path is not None:
+        _validate_fast_path(level, parsed_steps)
+
     return FlowDefinition(
         name=str(data["name"]),
         version=int(data["version"]),
@@ -508,6 +554,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
         hitl_selectors=tuple(str(x) for x in (data.get("hitl_selectors") or [])),
         hitl_keywords=tuple(str(x) for x in (data.get("hitl_keywords") or [])),
         evidence_screenshots=evidence_mode,
+        fast_path=fast_path,
         steps=tuple(parsed_steps),
     )
 

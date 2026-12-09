@@ -1,0 +1,14 @@
+# Optional HTTP fast path (flow field fast_path: http). Pinned, with hashes of the wheels for
+# Linux and Windows (CPython 3.11 and 3.12), so an offline bundle can be built and checked.
+#   pip install --require-hashes -r requirements-fast.txt
+lxml==6.2.1 \
+    --hash=sha256:f8d64847129da7c488e481ce969a6e88d426bc4f882f74ca5daf7231ad3a4813 \
+    --hash=sha256:e00bf11565ee75e55d552e80bb59b9691bdaa91f7b9bf8d5bec2c41910c286bc \
+    --hash=sha256:6e602ff0a6e619f8e39f9aee9f8b4b8dd88d28e3c650dafe62299f30b69b10f0 \
+    --hash=sha256:dbddc40890ba9aa021709f81f74ece3af741cdcc49c2e385822c455695ad37d8 \
+    --hash=sha256:0871dd64bfd2e230a8ed6d05edcd94add024f8449f973a19dfec53708917ffc8 \
+    --hash=sha256:104de12ae0c6fae326225dd5f4b04e73226378acab0e4656b151515a7ab8fff7
+cssselect==1.6.0 \
+    --hash=sha256:6df6eab9b264c0f2092a6e386b33610e1684a25e27925ecebe25e3d97cbf3525 \
+    --hash=sha256:8c83a7139e97b93aa5ebdc0f46e785f7056a08a8bf201e597a6a2629d7eb11db
+# wheels covered above (lxml 6.2.1): cp311 and cp312 manylinux x86_64 (two tags each) and win_amd64
