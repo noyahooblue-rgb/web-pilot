@@ -8,6 +8,19 @@
 - **W-03 确定性回放引擎**：有序定位候选（`role+name → label → text → test_id → css`）与降级告警、站点白名单、`readonly` 危险动作硬拦截、每步截图与脱敏快照证据、断点续跑、回放全程零模型调用。
 - **W-04 凭据存储、登录态加密与人在回路（HITL）**：`CredentialProvider` 接口 + 本机加密存储（Windows DPAPI / Fernet 回退）、加密 `storageState` 及过期重登、扫码/二次验证/验证码自动识别停在 `HUMAN_NEEDED` 等待人工继续。
 
+## W2（模型辅助录制）能力范围
+- **W-05 模型适配与快照**：OpenAI 兼容适配器（`OpenAICompatClient`、`ModelConfig`，调用审计），页面文字快照（密码框与已填凭据输入框显示 `***`，发送前二次清洗），本地假模型服务器（测试用）。
+- **W-06 AI 流程录制器**：模型逐步选择动作，录制成流程 YAML（`record_flow`）；`readonly` 录制命中危险词即拦截（`DANGER_BLOCKED`）；录制出的流程之后回放不再调用模型。
+
+## W3（自愈、命令行与工作台）能力范围
+- **W-07 自愈**：定位失败时生成待审提案（`heal_flow`），人工审阅差异和前后截图后显式采纳（`accept_proposal`，校验 SHA-256），绝不自动采纳。
+- **W-08 命令行、串联与工作台**：`web-pilot` 命令行（record / run / heal / chain）、多流程串联（`run_chain`）、本机回环的 SSR 工作台（人工继续、提案采纳或拒绝）。
+- **W-09 文档**：`docs/` 下有安全边界、快速上手、流程文件格式、现场接入与模型配置。
+
+## 静态门禁与度量
+- `python -m web_pilot.gate .` 在没有安装 Playwright 的机器上也能运行。门禁没有任何豁免机制（没有注释标记、没有文件或目录白名单），门禁自身的源码和 `.github/` 下的工作流同样被扫描；工作流里出现 `secrets` 引用、`pull_request_target` 或 `self-hosted` 即失败。
+- `python -m web_pilot.bench` 是度量脚手架：`--list` 列出场景，`--out` 保存一次运行，`--compare 前.json 后.json` 输出前后对照表。
+
 ## 本地快速验证
 
 ```bash

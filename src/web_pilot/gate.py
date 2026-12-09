@@ -1,4 +1,9 @@
-"""Static repository gate enforcing R1, R2, R4, and R9 on public repo content."""
+"""Static repository gate enforcing R1, R2, R4, and R9 on public repo content.
+
+There is deliberately no exemption mechanism: no comment marker, no file name, no directory
+silences a rule (WB0 / P1-WP1). The gate scans its own source like any other file; its patterns
+are assembled so they do not match themselves.
+"""
 
 from __future__ import annotations
 
@@ -33,7 +38,17 @@ SCAN_EXTS = {
     ".css",
     ".sh",
     ".ps1",
+    ".bat",
+    ".cmd",
+    ".ini",
+    ".cfg",
+    ".xml",
+    ".properties",
 }
+
+# Files scanned by exact name or prefix although their suffix is empty or unusual.
+SCAN_NAMES = {"Dockerfile", "Makefile"}
+SCAN_NAME_PREFIXES = (".env",)
 
 # Allowed RFC 5737 documentation/test IPv4 ranges and loopback/unspecified.
 ALLOWED_IPV4_NETS = (
@@ -73,6 +88,17 @@ _HTTP_DELETE_RE = re.compile(
 )
 _FORBIDDEN_ARTIFACT_RE = re.compile(r"(?:jf" + r"rog|arti" + r"factory)", re.IGNORECASE)
 
+# The old per-line exemption marker. It no longer exempts anything; seeing it is a violation.
+# Assembled in two pieces so this file does not contain the marker text itself.
+_EXEMPTION_MARKER = "gate:" + "allow-rule-def"
+
+# CI hygiene (R9: public repository, zero secrets, nothing exposed to fork PRs).
+# An expression is any ${{ ... }}; the tempered dot stops at the closing braces, so the word
+# in a later, unrelated place does not count, and a multi-line expression still does.
+_WF_SECRET_EXPR_RE = re.compile(r"\$\{\{(?:(?!\}\}).)*?\bsecrets\b", re.IGNORECASE | re.DOTALL)
+_WF_SECRETS_KEY_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?secrets[ \t]*:", re.IGNORECASE | re.MULTILINE)
+_WF_FORK_RISK_RE = re.compile(r"\b(?:pull_request_target|self-hosted)\b", re.IGNORECASE)
+
 
 @dataclass(frozen=True)
 class GateViolation:
@@ -102,9 +128,10 @@ def scan_file(path: Path, rel_path: str) -> list[GateViolation]:
 
     is_yaml_or_flow = path.suffix.lower() in {".yaml", ".yml"}
     for idx, line in enumerate(text.splitlines(), start=1):
-        # Allow gate's own regex definitions and explicit test-fixture markers.
-        if "gate:allow-rule-def" in line:
-            continue
+        if _EXEMPTION_MARKER in line:
+            violations.append(
+                GateViolation("R-GATE", rel_path, idx, "gate exemption markers are not permitted")
+            )
 
         if _TOKEN_RE.search(line):
             violations.append(
@@ -140,6 +167,50 @@ def scan_file(path: Path, rel_path: str) -> list[GateViolation]:
     return violations
 
 
+def _is_workflow_path(rel_path: str) -> bool:
+    return rel_path.startswith(".github/") and rel_path.endswith((".yml", ".yaml"))
+
+
+def scan_workflow(text: str, rel_path: str) -> list[GateViolation]:
+    """R9 CI rules for workflow and composite-action files: no secrets, no fork exposure."""
+    found: list[GateViolation] = []
+
+    def _line_of(pos: int) -> int:
+        return text.count("\n", 0, pos) + 1
+
+    for m in _WF_SECRET_EXPR_RE.finditer(text):
+        found.append(
+            GateViolation("R9/CI", rel_path, _line_of(m.start()), "CI must not reference secrets")
+        )
+    for m in _WF_SECRETS_KEY_RE.finditer(text):
+        found.append(
+            GateViolation("R9/CI", rel_path, _line_of(m.start()), "CI must not pass secrets")
+        )
+    for m in _WF_FORK_RISK_RE.finditer(text):
+        found.append(
+            GateViolation(
+                "R9/CI",
+                rel_path,
+                _line_of(m.start()),
+                f"fork-exposed workflow construct: {m.group(0).lower()}",
+            )
+        )
+    return found
+
+
+def _is_scanned(path: Path, rel_parts: tuple[str, ...]) -> bool:
+    # Only directories BELOW the scan root count: a checkout that happens to live under a
+    # directory called "build" must still be scanned.
+    if any(part in SKIP_DIRS for part in rel_parts[:-1]):
+        return False
+    name = path.name
+    return (
+        path.suffix.lower() in SCAN_EXTS
+        or name in SCAN_NAMES
+        or name.lower().startswith(SCAN_NAME_PREFIXES)
+    )
+
+
 def scan_directory(root: Path) -> list[GateViolation]:
     """Recursively scan a repository directory for R1/R2/R4/R9 gate violations."""
     root = root.resolve()
@@ -147,15 +218,17 @@ def scan_directory(root: Path) -> list[GateViolation]:
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if any(part in SKIP_DIRS for part in path.parts):
+        rel_path_obj = path.relative_to(root)
+        if not _is_scanned(path, rel_path_obj.parts):
             continue
-        if path.suffix.lower() not in SCAN_EXTS:
-            continue
-        rel = path.relative_to(root).as_posix()
-        # Exclude this gate implementation itself from self-matching its own patterns.
-        if rel == "src/web_pilot/gate.py":
-            continue
+        rel = rel_path_obj.as_posix()
         violations.extend(scan_file(path, rel))
+        if _is_workflow_path(rel):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            violations.extend(scan_workflow(text, rel))
     return violations
 
 
