@@ -389,6 +389,17 @@ class WorkbenchConfig:
     on_human_continue: Callable[[str], None] | None = None
 
 
+def _source_html(prop: Any) -> str:
+    """Where the proposal came from. A heuristic one is marked loudly and shows its score."""
+    if prop.source == "heuristic":
+        score = f"{prop.score:.2f}" if prop.score is not None else "?"
+        return (
+            '<span class="badge badge-warn">source=heuristic</span> '
+            f"相似度 {_esc(score)}：未调用模型，由名称相似度预匹配得出，请对照截图确认后再采纳"
+        )
+    return f'<span class="badge">source={_esc(prop.source)}</span>'
+
+
 def create_workbench_app(
     *,
     flows_dir: Path | str,
@@ -553,6 +564,7 @@ def create_workbench_app(
                 "</div>"
                 f'<p class="meta">提案编号：{_esc(prop.proposal_id)} · '
                 f"失败步：{_esc(prop.failed_step_id)}</p>"
+                f'<p class="meta">{_source_html(prop)}</p>'
                 f'<p class="meta">说明：{_esc(prop.rationale or "页面元素变更自愈")}</p>'
                 '<div class="actions">'
                 f'<a class="btn btn-primary" href="/proposals/{_esc(prop.proposal_id)}">'
@@ -752,6 +764,7 @@ def create_workbench_app(
             '<article class="card">'
             f'<p class="meta"><strong>失败步骤</strong>：{_esc(prop.failed_step_id)} '
             f"（{_esc(prop.failure_reason)}）</p>"
+            f'<p class="meta"><strong>来源</strong>：{_source_html(prop)}</p>'
             f'<p class="meta"><strong>修复说明</strong>：{_esc(prop.rationale)}</p>'
             f'<p class="meta"><strong>自动验证</strong>：'
             f'<span class="badge {_badge_for_status(prop.verification_status)}">'
