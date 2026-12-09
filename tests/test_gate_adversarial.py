@@ -162,6 +162,7 @@ def test_gate_cli_runs_without_playwright(tmp_path: Path) -> None:
 
 
 def test_public_names_still_resolve_lazily() -> None:
+    pytest.importorskip("playwright")  # resolving every public name imports the engine
     import importlib
     from typing import Any
 

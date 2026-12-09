@@ -137,6 +137,7 @@ class StepEvidence:
     error: str = ""
     output: Any = None
     text_digest: str = ""
+    screenshot_before_step: str = ""
 
 
 @dataclass
@@ -683,6 +684,10 @@ def _execute_step(
                 after_str = None
         # A failed step with no "before" picture of its own points at the state it started from.
         shown_before = before_str if (before_str or passed) else retained_before
+        borrowed_from = ""
+        if shown_before is not None and shown_before != before_str:
+            # a failed step without its own "before" picture shows the last kept one: say whose
+            borrowed_from = shown_before.rsplit("_", 1)[0]
         excerpt = _capture_snapshot_excerpt(page, secrets)
         dur = int((time.monotonic() - t0) * 1000)
         return StepEvidence(
@@ -692,6 +697,7 @@ def _execute_step(
             reason=reason,
             duration_ms=dur,
             screenshot_before=shown_before,
+            screenshot_before_step=borrowed_from,
             screenshot_after=after_str,
             snapshot_excerpt=excerpt,
             text_digest=hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),

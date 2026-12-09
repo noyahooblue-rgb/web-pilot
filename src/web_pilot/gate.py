@@ -25,6 +25,8 @@ SKIP_DIRS = {
     "node_modules",
 }
 
+_ROOT_ONLY_SKIP_DIRS = frozenset({"build", "dist"})
+
 SCAN_EXTS = {
     ".py",
     ".yaml",
@@ -82,7 +84,8 @@ _HTTP_DELETE_RE = re.compile(
     (?:
       \bmethod\s*=\s*["']DELETE["']
       |\b(?:requests|httpx|session|client)\.delete\s*\(
-      |\bcurl\b[^\n]*-X\s+DELETE\b
+      |\bcurl\b[^\n]*(?:-X\s*|--request[\s=]+)["']?DELETE\b
+      |\.request\s*\(\s*["']DELETE["']
     )
     """
 )
@@ -239,7 +242,12 @@ def scan_workflow(text: str, rel_path: str) -> list[GateViolation]:
 def _is_scanned(path: Path, rel_parts: tuple[str, ...]) -> bool:
     # Only directories BELOW the scan root count: a checkout that happens to live under a
     # directory called "build" must still be scanned.
-    if any(part in SKIP_DIRS for part in rel_parts[:-1]):
+    dirs = rel_parts[:-1]
+    if any(part in SKIP_DIRS - _ROOT_ONLY_SKIP_DIRS for part in dirs):
+        return False
+    # build/ and dist/ hold generated output only at the top of the tree; anywhere deeper they
+    # are ordinary source directories and are scanned like any other.
+    if dirs and dirs[0] in _ROOT_ONLY_SKIP_DIRS:
         return False
     name = path.name
     return (

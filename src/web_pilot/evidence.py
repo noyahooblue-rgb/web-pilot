@@ -13,8 +13,9 @@ Write flows default to ``all``, and so does any headed (debug) run.
 
 Masking
 -------
-Every screenshot goes through :func:`take_screenshot`, which paints password inputs and inputs
-whose value contains a known secret solid black before the picture is taken. The marks that
+Every screenshot goes through :func:`take_screenshot`, which paints password inputs, inputs
+whose value contains a known secret and contenteditable areas whose text contains one solid
+black before the picture is taken, in the page and in every frame of it. The marks that
 select them are removed again in a ``finally`` block.
 """
 
@@ -36,11 +37,13 @@ MASK_ATTR = "data-wp-mask"
 MASK_COLOR = "#000000"
 
 _MARK_JS = """(secrets) => {
+  const hasSecret = (text) => !!text && secrets.some(s => text.includes(s));
   for (const el of document.querySelectorAll('input, textarea')) {
     const v = typeof el.value === 'string' ? el.value : '';
-    if (el.type === 'password' || (v && secrets.some(s => v.includes(s)))) {
-      el.setAttribute('data-wp-mask', '1');
-    }
+    if (el.type === 'password' || hasSecret(v)) el.setAttribute('data-wp-mask', '1');
+  }
+  for (const el of document.querySelectorAll('[contenteditable]')) {
+    if (el.isContentEditable && hasSecret(el.innerText)) el.setAttribute('data-wp-mask', '1');
   }
 }"""
 
@@ -101,16 +104,26 @@ def take_screenshot(
     propagates. The marks are removed again whatever happens.
     """
     secret_list = sorted({s for s in secrets if s and len(s) >= 2})
-    page.evaluate(_MARK_JS, secret_list)
+    frames = list(page.frames)  # the main frame and every (i)frame, same-origin or not
+    marked: list[Any] = []
     try:
+        for frame in frames:
+            try:
+                frame.evaluate(_MARK_JS, secret_list)
+            except Exception:
+                if frame is page.main_frame:
+                    raise  # fail closed: no marks on the page itself, no picture
+                continue  # a detached or not yet loaded child frame has nothing to show
+            marked.append(frame)
         page.screenshot(
             path=str(path),
             full_page=full_page,
-            mask=[page.locator(f"[{MASK_ATTR}]")],
+            mask=[frame.locator(f"[{MASK_ATTR}]") for frame in marked],
             mask_color=MASK_COLOR,
         )
     finally:
-        try:
-            page.evaluate(_UNMARK_JS)
-        except Exception:
-            pass
+        for frame in marked:
+            try:
+                frame.evaluate(_UNMARK_JS)
+            except Exception:
+                pass

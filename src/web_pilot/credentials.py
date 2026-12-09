@@ -8,7 +8,9 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import sys
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
@@ -170,7 +172,9 @@ _LEGACY_FERNET = b"FERNET:"
 def _atomic_write(path: Path, data: bytes) -> None:
     """Write `data` so that a crash leaves either the old file or the new one, never a mix."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    # unique per process, thread and call: concurrent writers never share a temporary file
+    tag = f"{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    tmp = path.with_name(f"{path.name}.{tag}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
