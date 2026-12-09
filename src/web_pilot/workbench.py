@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from web_pilot.engine import RunResult
 from web_pilot.flow import FlowDefinition, load_flow
 from web_pilot.healer import HealProposal, accept_proposal, load_proposal, reject_proposal
+from web_pilot.sanitize import sanitize_error
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -776,7 +777,7 @@ def create_workbench_app(
         try:
             accept_proposal(pp, flow_path)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=sanitize_error(str(exc))) from exc
         return RedirectResponse(url=f"/proposals/{proposal_id}", status_code=303)
 
     @app.post("/proposals/{proposal_id}/reject")
@@ -787,7 +788,7 @@ def create_workbench_app(
         try:
             reject_proposal(pp, reason=reason)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=sanitize_error(str(exc))) from exc
         return RedirectResponse(url=f"/proposals/{proposal_id}", status_code=303)
 
     @app.get("/media/{scope}/{item_id}/{filename}")

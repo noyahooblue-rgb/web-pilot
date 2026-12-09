@@ -41,6 +41,65 @@ from web_pilot.sanitize import sanitize_error, scrub_secrets
 
 _VAR_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_.:-]+)\}")
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+_DOWNLOAD_BAD_CHARS = frozenset('<>:"|?*')
+
+
+def safe_download_name(suggested: str) -> str | None:
+    """File name to store a download under, or None when the site's suggestion is unusable.
+
+    Only the last path segment counts. A name that is empty, '.'/'..', has control characters,
+    a drive/stream colon or other characters Windows forbids, a reserved device name, or ends in
+    a dot or space is refused instead of being 'repaired' into something the site chose.
+    """
+    name = suggested.replace("\\", "/").rsplit("/", 1)[-1]
+    if not name or name in {".", ".."} or len(name) > 200:
+        return None
+    if any(ord(ch) < 32 or ch in _DOWNLOAD_BAD_CHARS for ch in name):
+        return None
+    if name.endswith((".", " ")):
+        return None
+    if name.split(".", 1)[0].strip().lower() in _WINDOWS_RESERVED_NAMES:
+        return None
+    return name
+
+
+def sha256_file(path: Path, *, chunk_size: int = 1 << 20) -> str:
+    """SHA-256 of a file without ever holding it in memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            block = handle.read(chunk_size)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _free_download_path(dl_dir: Path, name: str) -> Path:
+    """dl_dir/name, or dl_dir/stem-N.ext when taken; always inside dl_dir."""
+    root = dl_dir.resolve()
+    candidate = dl_dir / name
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    counter = 2
+    while candidate.exists():
+        candidate = dl_dir / (f"{stem}-{counter}" + (f".{ext}" if ext else ""))
+        counter += 1
+    if not candidate.resolve().is_relative_to(root):
+        raise ValueError("download path escapes the download directory")
+    return candidate
+
 
 class ReasonCode(StrEnum):
     OK = "OK"
@@ -338,7 +397,6 @@ def run(
         vault = EncryptedStorageStateVault(
             storage_state_path,
             ttl_seconds=storage_state_ttl_seconds,
-            force_fernet=True,
         )
         ts = now_fn() if now_fn is not None else time.time()
         loaded_state = vault.load(now=ts)
@@ -526,6 +584,26 @@ def _execute_step(
             output=out_val,
         )
 
+    def _stop_if_human_needed() -> StepEvidence | None:
+        """Second factor, captcha or QR code on the page we just reached: stop (or hand over)."""
+        hit = detect_human_needed(
+            page, extra_selectors=flow.hitl_selectors, extra_keywords=flow.hitl_keywords
+        )
+        if hit is None:
+            return None
+        if human_continue_hook is None:
+            return _finish(
+                "human_needed",
+                ReasonCode.HUMAN_NEEDED,
+                f"human action required ({hit.kind}): {hit.detail}",
+            )
+        open_human_window(context, page)
+        try:
+            human_continue_hook(page, hit.kind)
+        finally:
+            close_policy(context)
+        return None
+
     try:
         if step.confirm == "human" and step.action not in {"click", "read_table"}:
             if stop_before_confirm:
@@ -559,6 +637,9 @@ def _execute_step(
                 return _finish(
                     "blocked", ReasonCode.SITE_BLOCKED, f"redirected outside allowlist: {page.url}"
                 )
+            stopped = _stop_if_human_needed()
+            if stopped is not None:
+                return stopped
 
         elif step.action == "login":
             # If a valid encrypted storageState was loaded and expect already holds, skip re-login.
@@ -714,6 +795,7 @@ def _execute_step(
                             ReasonCode.DANGER_BLOCKED,
                             f"human rejected confirmation for step '{step.id}' ({reason_kw})",
                         )
+            url_before_click = page.url
             try:
                 loc.click(timeout=min(step_timeout, 2500))
             except Exception as exc:
@@ -724,6 +806,14 @@ def _execute_step(
                 return _finish(
                     "blocked", ReasonCode.SITE_BLOCKED, f"navigation outside allowlist: {page.url}"
                 )
+            if page.url != url_before_click or step.expect is not None:
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=min(step_timeout, 3000))
+                except Exception:
+                    pass
+                stopped = _stop_if_human_needed()
+                if stopped is not None:
+                    return stopped
 
         elif step.action == "fill":
             loc, idx = _resolve_locator(page, step.target)
@@ -852,9 +942,14 @@ def _execute_step(
             with page.expect_download(timeout=step_timeout) as dl_info:
                 loc.click(timeout=step_timeout)
             dl = dl_info.value
-            dest = dl_dir / dl.suggested_filename
+            safe_name = safe_download_name(str(dl.suggested_filename))
+            if safe_name is None:
+                return _finish(
+                    "blocked", ReasonCode.DANGER_BLOCKED, "download file name was rejected"
+                )
+            dest = _free_download_path(dl_dir, safe_name)
             dl.save_as(str(dest))
-            sha256 = hashlib.sha256(dest.read_bytes()).hexdigest()
+            sha256 = sha256_file(dest)
             step_output = {"filename": dest.name, "sha256": sha256, "size": dest.stat().st_size}
 
         elif step.action == "assert":

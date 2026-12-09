@@ -71,10 +71,10 @@ def test_windows_dpapi_or_fernet_default_backend_roundtrip(tmp_path: Path) -> No
 
     if sys.platform == "win32":
         assert store.backend_name == "dpapi"
-        assert raw_bytes.startswith(b"DPAPI:")
+        assert raw_bytes.startswith(b"WPE\x01D")
     else:
         assert store.backend_name == "fernet"
-        assert raw_bytes.startswith(b"FERNET:")
+        assert raw_bytes.startswith(b"WPE\x01F")
 
     reloaded = LocalEncryptedCredentialStore(store_path, force_fernet=False)
     assert reloaded.get("demo.password") == canary_pw
