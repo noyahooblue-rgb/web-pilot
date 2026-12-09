@@ -215,6 +215,17 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/ajax-write":
+                # A button WITHOUT any danger word whose click fires an AJAX write (WB1 tests).
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body>"
+                    "<h1>虚构刷新页</h1>"
+                    "<button type='button' id='btn-refresh' "
+                    "onclick=\"fetch('/api/ajax-write',{method:'POST',body:'{}'})\">刷新数据</button>"
+                    "</body></html>"
+                )
+                return
+
             if path == "/external-link":
                 ext_target = qs.get("to", ["https://outside.example.invalid/landing"])[0]
                 self._send_html(
@@ -376,6 +387,10 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Set-Cookie", "wp_session=valid-demo-session; Path=/")
                 self.send_header("Location", "/list?page=1")
                 self.end_headers()
+                return
+
+            if self.path == "/api/ajax-write":
+                self._send_json({"ok": True})
                 return
 
             if self.path == "/api/execute":
