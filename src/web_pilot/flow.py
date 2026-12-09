@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,7 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
             "additionalProperties": {"type": "string"},
         },
         "login": {"type": ["string", "null"]},
+        "login_path": {"type": "string"},
         "extra_danger_keywords": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
@@ -201,6 +203,7 @@ class FlowDefinition:
     inputs: dict[str, str] = field(default_factory=dict)
     outputs: dict[str, str] = field(default_factory=dict)
     login: str | None = None
+    login_path: str | None = None
     extra_danger_keywords: tuple[str, ...] = ()
     hitl_selectors: tuple[str, ...] = ()
     hitl_keywords: tuple[str, ...] = ()
@@ -228,6 +231,25 @@ def matches_danger_keyword(
         if kw.lower() in low:
             return kw
     return None
+
+
+_LOGIN_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$")
+
+
+def _validate_login_path(path: str, danger_words: tuple[str, ...]) -> str:
+    """login_path: plain same-origin path, no host, query, dot segment or danger word."""
+    if not _LOGIN_PATH_RE.match(path) or path.startswith("//"):
+        raise FlowValidationError(
+            "login_path must be a plain absolute path such as /api/login "
+            "(no host, query or fragment)"
+        )
+    decoded = urllib.parse.unquote(path)
+    if any(seg in {".", ".."} for seg in decoded.split("/")):
+        raise FlowValidationError("login_path must not contain dot segments")
+    hit = matches_danger_keyword(decoded, danger_words)
+    if hit is not None:
+        raise FlowValidationError(f"login_path contains the danger word '{hit}'")
+    return path
 
 
 def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCandidate, ...]:
@@ -319,6 +341,10 @@ def validate_flow_data(data: Any) -> FlowDefinition:
     outputs = {str(k): str(v) for k, v in (data.get("outputs") or {}).items()}
     extra_danger = tuple(str(x) for x in (data.get("extra_danger_keywords") or []))
     danger_words = tuple(list(DEFAULT_DANGER_KEYWORDS) + list(extra_danger))
+
+    login_path: str | None = None
+    if "login_path" in data:
+        login_path = _validate_login_path(str(data["login_path"]), danger_words)
 
     defined_inputs = set(inputs.keys())
     seen_ids: set[str] = set()
@@ -477,6 +503,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
         inputs=inputs,
         outputs=outputs,
         login=str(data["login"]) if data.get("login") else None,
+        login_path=login_path,
         extra_danger_keywords=extra_danger,
         hitl_selectors=tuple(str(x) for x in (data.get("hitl_selectors") or [])),
         hitl_keywords=tuple(str(x) for x in (data.get("hitl_keywords") or [])),

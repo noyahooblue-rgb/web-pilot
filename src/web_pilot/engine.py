@@ -641,7 +641,7 @@ def _execute_step(
                 ReasonCode.HUMAN_NEEDED,
                 f"human action required ({hit.kind}): {hit.detail}",
             )
-        open_human_window(context, page)
+        open_human_window(context, page, flow.danger_keywords)
         try:
             human_continue_hook(page, hit.kind)
         finally:
@@ -720,7 +720,7 @@ def _execute_step(
                 )
                 if hitl is not None:
                     if human_continue_hook is not None:
-                        open_human_window(context, page)
+                        open_human_window(context, page, flow.danger_keywords)
                         try:
                             human_continue_hook(page, hitl.kind)
                         finally:
@@ -770,12 +770,31 @@ def _execute_step(
                             degraded, degraded_idx = True, idx
                         # The login POST is allowed only to the credential form's own target.
                         if password_box is not None:
-                            refusal = arm_login(context, page, password_box, flow.danger_keywords)
+                            refusal = arm_login(
+                                context,
+                                page,
+                                password_box,
+                                flow.danger_keywords,
+                                login_path=flow.login_path,
+                            )
                             if refusal is not None:
                                 return _finish("blocked", ReasonCode.DANGER_BLOCKED, refusal)
                         open_login_window(context)
                         try:
-                            s_loc.click(timeout=step_timeout)
+                            if flow.login_path:
+                                # A script login has no navigation to wait for: hold the window
+                                # open until the declared login POST has been answered.
+                                declared = flow.login_path
+                                with page.expect_response(
+                                    lambda r: (
+                                        r.request.method == "POST"
+                                        and urllib.parse.urlsplit(r.url).path == declared
+                                    ),
+                                    timeout=step_timeout,
+                                ):
+                                    s_loc.click(timeout=step_timeout)
+                            else:
+                                s_loc.click(timeout=step_timeout)
                             page.wait_for_load_state("domcontentloaded", timeout=step_timeout)
                         finally:
                             close_policy(context)
@@ -788,7 +807,7 @@ def _execute_step(
                     )
                     if post_hitl is not None:
                         if human_continue_hook is not None:
-                            open_human_window(context, page)
+                            open_human_window(context, page, flow.danger_keywords)
                             try:
                                 human_continue_hook(page, post_hitl.kind)
                             finally:
