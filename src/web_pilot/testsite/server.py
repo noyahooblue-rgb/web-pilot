@@ -289,6 +289,15 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 return
 
+            if path == "/with-image":
+                # A page whose image lives on another host: subresources are allowlisted too (WB6).
+                src = qs.get("src", [""])[0].replace("'", "%27")
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body><h1>带外部图片的页面</h1>"
+                    f"<img id='ext' src='{src}' alt=''></body></html>"
+                )
+                return
+
             if path == "/js-page":
                 # Content that only exists after a script ran: an HTTP fetch cannot see it (WB5).
                 self._send_html(
