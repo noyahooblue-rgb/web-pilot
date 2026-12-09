@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import re
 import select
 import socket
 import threading
@@ -279,6 +280,42 @@ def gate_for(context: BrowserContext) -> SiteGate | None:
     return _GATES.get(context)
 
 
+MAX_LINE = 65536
+_FRAMING = frozenset({"content-length", "transfer-encoding"})
+_CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,16}")
+_DIGITS = re.compile(r"[0-9]{1,18}")
+
+
+class _BadRequest(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _Framing:
+    length: int | None = None
+    chunked: bool = False
+
+
+def _request_framing(headers: Any) -> _Framing:
+    """How the request body is delimited, or _BadRequest when that is ambiguous (RFC 9112 §6):
+    Content-Length together with Transfer-Encoding, several different Content-Length values,
+    a Content-Length that is not a plain number, a Transfer-Encoding other than chunked."""
+    te = [v for raw in headers.get_all("Transfer-Encoding") or [] for v in raw.split(",")]
+    cl = [v for raw in headers.get_all("Content-Length") or [] for v in raw.split(",")]
+    if te and cl:
+        raise _BadRequest("Content-Length together with Transfer-Encoding")
+    if te:
+        if [v.strip().lower() for v in te] != ["chunked"]:
+            raise _BadRequest("Transfer-Encoding other than chunked")
+        return _Framing(chunked=True)
+    if cl:
+        values = {v.strip() for v in cl}
+        if len(values) != 1 or not _DIGITS.fullmatch(next(iter(values))):
+            raise _BadRequest("Content-Length is ambiguous or not a number")
+        return _Framing(length=int(next(iter(values))))
+    return _Framing()
+
+
 def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -365,6 +402,11 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
             if not gate.allows(url):
                 self._deny(method, record_target(url))
                 return
+            try:
+                framing = _request_framing(self.headers)
+            except _BadRequest:
+                self._bad_request()
+                return
             host, port = parts.hostname, parts.port or 80
             via = _upstream_proxy("http", host)
             try:
@@ -380,13 +422,22 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
             try:
                 lines = [f"{method} {target} HTTP/1.1"]
                 for name, value in self.headers.items():
-                    if name.lower() not in _HOP_BY_HOP:
+                    if name.lower() not in _HOP_BY_HOP | _FRAMING:
                         lines.append(f"{name}: {value}")
+                if framing.length is not None:
+                    lines.append(f"Content-Length: {framing.length}")
+                elif framing.chunked:
+                    lines.append("Transfer-Encoding: chunked")
                 if via is not None and via[2]:
                     lines.append(f"Proxy-Authorization: {via[2]}")
                 lines.append("Connection: close")
                 upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
-                self._relay_body(upstream)
+                try:
+                    self._relay_body(upstream, framing)
+                except _BadRequest:
+                    upstream.close()  # the upstream never sees a complete request
+                    self._bad_request()
+                    return
                 self.close_connection = True
                 while True:
                     data = upstream.recv(65536)
@@ -399,28 +450,54 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
             finally:
                 upstream.close()
 
-        def _relay_body(self, upstream: socket.socket) -> None:
-            length = self.headers.get("Content-Length")
-            if length is not None and length.strip().isdigit():
-                left = int(length)
+        def _bad_request(self) -> None:
+            body = b"bad request: ambiguous or broken message framing"
+            self.send_response(400, "Bad Request")
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+        def _line(self) -> bytes:
+            line = self.rfile.readline(MAX_LINE + 1)
+            if len(line) > MAX_LINE or not line.endswith(b"\n"):
+                raise _BadRequest("line too long or truncated")
+            return line
+
+        def _relay_body(self, upstream: socket.socket, framing: _Framing) -> None:
+            if framing.length is not None:
+                left = framing.length
                 while left > 0:
                     data = self.rfile.read(min(left, 65536))
                     if not data:
-                        break
+                        raise _BadRequest("body shorter than Content-Length")
                     upstream.sendall(data)
                     left -= len(data)
-            elif "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
-                while True:
-                    size_line = self.rfile.readline()
+                return
+            if not framing.chunked:
+                return
+            while True:
+                size_line = self._line()
+                size_field = size_line.split(b";", 1)[0].strip()
+                if not _CHUNK_SIZE.fullmatch(size_field):
+                    raise _BadRequest("chunk size is not hex")
+                try:
+                    size = int(size_field, 16)
+                except ValueError as exc:
+                    raise _BadRequest("chunk size is not hex") from exc
+                if size == 0:
                     upstream.sendall(size_line)
-                    size = int(size_line.split(b";", 1)[0].strip() or b"0", 16)
-                    if size == 0:
-                        while True:  # trailers, up to the empty line
-                            trailer = self.rfile.readline()
-                            upstream.sendall(trailer)
-                            if trailer in (b"\r\n", b"\n", b""):
-                                return
-                    upstream.sendall(self.rfile.read(size + 2))
+                    while True:  # trailers, up to the empty line
+                        trailer = self._line()
+                        upstream.sendall(trailer)
+                        if trailer in (b"\r\n", b"\n"):
+                            return
+                data = self.rfile.read(size + 2)
+                if len(data) != size + 2 or not data.endswith(b"\r\n"):
+                    raise _BadRequest("chunk shorter than its size")
+                upstream.sendall(size_line + data)
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _forward
 
