@@ -22,6 +22,12 @@ Audit
 
 Everything is bound to the browser context, not the browser, so a pooled browser (WB3) cannot
 carry an allowance from one run into the next.
+
+Sites (WB6)
+    The allowlist of hosts is enforced by the site gate (site_gate.py), also per context and for
+    every level: a request to a host outside the allowlist, a redirect hop or a subresource
+    included, is refused before it is sent and recorded as SITE_BLOCKED. A route handler cannot
+    do that part, because Playwright does not call it again for redirect hops.
 """
 
 from __future__ import annotations

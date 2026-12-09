@@ -108,8 +108,8 @@ def test_a_subresource_from_outside_is_never_requested(
     res = run(_flow(f"/with-image?src={src}"), {"base_url": site.base_url}, None, tmp_path)
     assert res.status == "passed", res.error  # the page itself is fine; the image is refused
     assert outside.access_log == []
-    # recorded as origin + path: never the query string
-    assert _site_blocked(res) == [f"http://localhost:{outside.port}/pixel.png"]
+    # recorded as origin + path, never the query string (the browser may ask more than once)
+    assert set(_site_blocked(res)) == {f"http://localhost:{outside.port}/pixel.png"}
 
 
 # --- with a machine proxy configured --------------------------------------------------------

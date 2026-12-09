@@ -38,6 +38,7 @@ from web_pilot.net_guard import (
     policy_for,
 )
 from web_pilot.sanitize import sanitize_error, scrub_secrets
+from web_pilot.site_gate import new_gated_context
 from web_pilot.snapshot import InteractiveElement, capture_page_snapshot
 
 RECORDER_TOOLS: list[dict[str, Any]] = [
@@ -340,7 +341,8 @@ def record_flow(
     with sync_playwright() as pw:
         browser = _launch_chromium(pw, headless=headless)
         try:
-            context = browser.new_context(accept_downloads=True)
+            # WB6: the allowlist holds before any request (redirect hops, subresources).
+            context = new_gated_context(browser, sites_tuple, accept_downloads=True)
             # P1-WP2: a readonly recording reaches the target site with zero write requests;
             # the only exception is the credential form's own login POST (see net_guard).
             in_login = [False]

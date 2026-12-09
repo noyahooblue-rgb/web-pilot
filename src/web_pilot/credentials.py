@@ -169,6 +169,45 @@ _LEGACY_DPAPI = b"DPAPI:"
 _LEGACY_FERNET = b"FERNET:"
 
 
+class AtomicWriteError(OSError):
+    """An atomic write whose final rename kept being refused; the old file is unchanged."""
+
+
+# Windows refuses os.replace onto a file that another writer is replacing at that moment
+# (PermissionError, WinError 5/32). Writers in this process take one lock per target path, and a
+# refused rename is retried briefly: 5 attempts, waits 20/40/80/160 ms (0.3 s in total).
+REPLACE_ATTEMPTS = 5
+REPLACE_FIRST_WAIT = 0.02
+_TARGET_LOCKS: dict[str, threading.Lock] = {}
+_TARGET_LOCKS_GUARD = threading.Lock()
+
+
+def _target_lock(path: Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(path))
+    with _TARGET_LOCKS_GUARD:
+        lock = _TARGET_LOCKS.get(key)
+        if lock is None:
+            lock = _TARGET_LOCKS[key] = threading.Lock()
+        return lock
+
+
+def _replace_with_retry(tmp: Path, path: Path) -> None:
+    wait = REPLACE_FIRST_WAIT
+    for attempt in range(1, REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            if attempt == REPLACE_ATTEMPTS:
+                raise AtomicWriteError(
+                    exc.errno,
+                    f"atomic write of {path.name} failed: the rename was refused "
+                    f"{REPLACE_ATTEMPTS} attempts in a row",
+                ) from exc
+            time.sleep(wait)
+            wait *= 2
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     """Write `data` so that a crash leaves either the old file or the new one, never a mix."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,7 +220,8 @@ def _atomic_write(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        with _target_lock(path):
+            _replace_with_retry(tmp, path)
     except BaseException:
         try:
             tmp.unlink()

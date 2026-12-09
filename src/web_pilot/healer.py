@@ -45,6 +45,7 @@ from web_pilot.llm import (
 )
 from web_pilot.net_guard import install_readonly_guard
 from web_pilot.sanitize import sanitize_error, scrub_secrets
+from web_pilot.site_gate import new_gated_context
 from web_pilot.snapshot import PageSnapshot, capture_page_snapshot
 
 _HEAL_TOOLS: list[dict[str, Any]] = [
@@ -269,7 +270,7 @@ def _capture_failure_state(
 
     step_outputs: dict[str, Any] = {}
     with browser_session(pool, headless=headless) as browser:
-        context: BrowserContext = browser.new_context(accept_downloads=True)
+        context: BrowserContext = new_gated_context(browser, flow.sites, accept_downloads=True)
         in_login_step = [False]
         _install_no_write_route_guard(context, in_login_step)
         page: Page = context.new_page()
@@ -351,7 +352,9 @@ def _verify_write_flow_safe(
 
     step_outputs: dict[str, Any] = {}
     with browser_session(pool, headless=headless) as browser:
-        context: BrowserContext = browser.new_context(accept_downloads=True)
+        context: BrowserContext = new_gated_context(
+            browser, patched_flow.sites, accept_downloads=True
+        )
         in_login_step = [False]
         _install_no_write_route_guard(context, in_login_step)
         page: Page = context.new_page()

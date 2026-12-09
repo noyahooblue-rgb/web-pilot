@@ -39,6 +39,7 @@ from web_pilot.flow import (
 )
 from web_pilot.hitl import detect_human_needed
 from web_pilot.net_guard import (
+    BlockedRequest,
     arm_login,
     close_policy,
     install_readonly_guard,
@@ -47,6 +48,7 @@ from web_pilot.net_guard import (
     policy_for,
 )
 from web_pilot.sanitize import sanitize_error, scrub_secrets
+from web_pilot.site_gate import gate_for, is_site_allowed, new_gated_context
 
 _VAR_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_.:-]+)\}")
 
@@ -151,30 +153,24 @@ class RunResult:
     model_calls: int = 0
     fast_path: str = "off"  # off | http | fallback | blocked
     fast_path_fallback_reason: str = ""
+    # every request the network guards refused (method, origin + path, reason), in order
+    blocked_requests: list[BlockedRequest] = field(default_factory=list)
 
 
-def _is_site_allowed(url: str, allowed_sites: tuple[str, ...]) -> bool:
-    if not url or url in {"about:blank", "chrome://newtab/"}:
-        return True
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in {"http", "https"}:
-        return False
-    host = (parsed.hostname or "").lower()
-    netloc = parsed.netloc.lower()
-    if not host:
-        return False
-    for raw_site in allowed_sites:
-        s = raw_site.strip().lower()
-        if s.startswith("http://") or s.startswith("https://"):
-            sp = urllib.parse.urlsplit(s)
-            s_host = (sp.hostname or "").lower()
-            s_netloc = sp.netloc.lower()
-            if netloc == s_netloc or host == s_host or host.endswith("." + s_host):
-                return True
-        else:
-            if netloc == s or host == s or host.endswith("." + s):
-                return True
-    return False
+# One definition, shared with the site gate (WB6).
+_is_site_allowed = is_site_allowed
+
+
+def _refused(context: BrowserContext) -> list[BlockedRequest]:
+    """What the guards of `context` refused: write requests (readonly guard), then sites."""
+    out: list[BlockedRequest] = []
+    policy = policy_for(context)
+    if policy is not None:
+        out.extend(policy.blocked)
+    gate = gate_for(context)
+    if gate is not None:
+        out.extend(gate.since(0))
+    return out
 
 
 def _resolve_value(
@@ -525,7 +521,8 @@ def run(
         ctx_kwargs: dict[str, Any] = {"accept_downloads": True}
         if loaded_state is not None:
             ctx_kwargs["storage_state"] = loaded_state
-        context: BrowserContext = browser.new_context(**ctx_kwargs)
+        # WB6: every request of this context goes through its own site gate (all levels).
+        context: BrowserContext = new_gated_context(browser, flow.sites, **ctx_kwargs)
         in_login_step = [False]
         if flow.level == "readonly":
             # S4 network-level readonly fallback (shared implementation, see net_guard).
@@ -599,17 +596,22 @@ def run(
                         model_calls=0,
                         fast_path=fast_state,
                         fast_path_fallback_reason=fast_reason,
+                        blocked_requests=_refused(context),
                     )
                 if step_ev.output is not None:
                     step_outputs[step.id] = step_ev.output
                     if step.output_key:
                         step_outputs[step.output_key] = step_ev.output
+            refused = _refused(context)
         finally:
+            gate = gate_for(context)
             try:
                 context.close()
             except Exception:
                 # a browser that died under the run: the run's own error is the one to report
                 pass
+            if gate is not None:
+                gate.close()
 
     return RunResult(
         status="passed",
@@ -617,6 +619,7 @@ def run(
         outputs=_collect_flow_outputs(flow, run_inputs, step_outputs, creds),
         steps=evidence_list,
         model_calls=0,
+        blocked_requests=refused,
         fast_path=fast_state,
         fast_path_fallback_reason=fast_reason,
     )
@@ -786,11 +789,30 @@ def _execute_step(
                         ReasonCode.DANGER_BLOCKED,
                         f"readonly flow blocked a url containing the danger word '{hit}'",
                     )
-            page.goto(target_url, wait_until="domcontentloaded", timeout=step_timeout)
+            gate = gate_for(context)
+            mark = gate.count() if gate is not None else 0
+            try:
+                page.goto(target_url, wait_until="domcontentloaded", timeout=step_timeout)
+            except Exception:
+                refused_nav = gate.since(mark) if gate is not None else []
+                if refused_nav:
+                    # the gate answered a hop outside the allowlist before it was sent
+                    return _finish(
+                        "blocked",
+                        ReasonCode.SITE_BLOCKED,
+                        "redirect outside allowlist refused before it was sent: "
+                        f"{refused_nav[0].target}",
+                    )
+                raise
             if not _is_site_allowed(page.url, flow.sites):
-                return _finish(
-                    "blocked", ReasonCode.SITE_BLOCKED, f"redirected outside allowlist: {page.url}"
+                refused_nav = gate.since(mark) if gate is not None else []
+                refused_msg = "redirect outside allowlist refused before it was sent"
+                detail = (
+                    f"{refused_msg}: {refused_nav[0].target}"
+                    if refused_nav
+                    else f"redirected outside allowlist: {page.url}"
                 )
+                return _finish("blocked", ReasonCode.SITE_BLOCKED, detail)
             stopped = _stop_if_human_needed()
             if stopped is not None:
                 return stopped
