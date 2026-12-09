@@ -1,0 +1,250 @@
+"""The one network guard (WB1 / P1-WP2, P1-WP4-2).
+
+Replay, healing and recording all install the same guard on their browser context. Outside the
+two narrow allowances below, every request whose method is not GET, HEAD or OPTIONS is aborted.
+
+Login allowance
+    Taken from the credential form itself: the POST target of the form that contains the
+    password box the credentials are typed into. It must be a same-origin path without a danger
+    word, and only exists after the window is opened right before the submit click: at most
+    30 seconds and at most 3 POST requests, to that one path.
+
+Human window
+    While a person works on a verification page (second factor, captcha, QR), the POST paths
+    of the forms ON THAT PAGE are allowed, same origin, at most 5 requests, until closed.
+    A script of the page is not a person: its other requests stay blocked.
+
+Everything is bound to the browser context, not the browser, so a pooled browser (WB3) cannot
+carry an allowance from one run into the next.
+"""
+
+from __future__ import annotations
+
+import posixpath
+import threading
+import time
+import weakref
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from playwright.sync_api import BrowserContext, Locator, Page
+
+from web_pilot.flow import matches_danger_keyword
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+LOGIN_WINDOW_SECONDS = 30.0
+LOGIN_MAX_POSTS = 3
+HUMAN_MAX_POSTS = 5
+
+
+@dataclass(frozen=True)
+class BlockedRequest:
+    method: str
+    target: str  # origin + path only: query strings can carry secrets
+    reason: str
+
+
+def _origin_of(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def _norm_path(path: str) -> str:
+    """Decoded, dot-segment-free path; '' becomes '/'."""
+    cleaned = posixpath.normpath(unquote(path or "/"))
+    if path.endswith("/") and cleaned != "/":
+        cleaned += "/"
+    return cleaned if cleaned.startswith("/") else "/" + cleaned
+
+
+class LoginPolicy:
+    """State of the two allowances for one browser context."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        window_seconds: float = LOGIN_WINDOW_SECONDS,
+        max_posts: int = LOGIN_MAX_POSTS,
+        human_max_posts: int = HUMAN_MAX_POSTS,
+    ) -> None:
+        self._clock = clock
+        self._window_seconds = window_seconds
+        self._max_posts = max_posts
+        self._human_max_posts = human_max_posts
+        self._lock = threading.Lock()
+        self.blocked: list[BlockedRequest] = []
+        self._mode: str | None = None  # None | "login" | "human"
+        self._origin = ""
+        self._paths: frozenset[str] = frozenset()
+        self._opened_at: float | None = None
+        self._used = 0
+
+    # -- login allowance -------------------------------------------------------------------
+    def arm(self, origin: str, path: str, danger_keywords: tuple[str, ...]) -> str | None:
+        """Remember the credential form's POST path. Returns a refusal reason or None."""
+        norm = _norm_path(path)
+        hit = matches_danger_keyword(norm, danger_keywords)
+        if hit is not None:
+            return f"login form posts to a path containing the danger word '{hit}'"
+        with self._lock:
+            self._mode = "login"
+            self._origin = origin.lower().rstrip("/")
+            self._paths = frozenset({norm})
+            self._opened_at = None
+            self._used = 0
+        return None
+
+    def open_window(self) -> None:
+        with self._lock:
+            if self._mode == "login":
+                self._opened_at = self._clock()
+                self._used = 0
+
+    # -- human window ----------------------------------------------------------------------
+    def open_human_window(self, origin: str, paths: set[str]) -> None:
+        with self._lock:
+            self._mode = "human"
+            self._origin = origin.lower().rstrip("/")
+            self._paths = frozenset(_norm_path(p) for p in paths)
+            self._opened_at = self._clock()
+            self._used = 0
+
+    def close(self) -> None:
+        with self._lock:
+            self._mode = None
+            self._origin = ""
+            self._paths = frozenset()
+            self._opened_at = None
+            self._used = 0
+
+    # -- decisions -------------------------------------------------------------------------
+    def refuse(self, method: str, url: str, reason: str) -> None:
+        parts = urlsplit(url)
+        target = f"{_origin_of(url)}{parts.path}"
+        with self._lock:
+            self.blocked.append(BlockedRequest(method.upper(), target, reason))
+
+    def allows(self, method: str, url: str) -> bool:
+        """True if this request may go out; every refusal is recorded in `blocked`."""
+        m = method.upper()
+        if m in SAFE_METHODS:
+            return True
+        reason = self._decide(m, url)
+        if reason is not None:
+            self.refuse(m, url, reason)
+            return False
+        return True
+
+    def _decide(self, method: str, url: str) -> str | None:
+        with self._lock:
+            if self._mode is None or self._opened_at is None:
+                return "write request outside an open login or human window"
+            if method != "POST":
+                return f"{method} is never allowed in a login or human window"
+            if _origin_of(url) != self._origin:
+                return "request goes to another origin than the page"
+            if _norm_path(urlsplit(url).path) not in self._paths:
+                return "path is not a form target of the login or verification page"
+            if self._mode == "login":
+                if self._clock() - self._opened_at > self._window_seconds:
+                    return "login window expired"
+                limit = self._max_posts
+            else:
+                limit = self._human_max_posts
+            if self._used >= limit:
+                return "too many POST requests in the window"
+            self._used += 1
+            return None
+
+
+_POLICIES: weakref.WeakKeyDictionary[BrowserContext, LoginPolicy] = weakref.WeakKeyDictionary()
+
+
+def policy_for(context: BrowserContext) -> LoginPolicy | None:
+    return _POLICIES.get(context)
+
+
+def install_readonly_guard(
+    context: BrowserContext,
+    in_login_step: list[bool],
+    *,
+    clock: Callable[[], float] = time.monotonic,
+) -> LoginPolicy:
+    """Install the guard on `context`. `in_login_step[0]` says a login action is running."""
+    policy = LoginPolicy(clock=clock)
+    _POLICIES[context] = policy
+
+    def _guard(route: Any) -> None:
+        request = route.request
+        method = str(request.method).upper()
+        url = str(request.url)
+        if method in SAFE_METHODS:
+            route.continue_()
+        elif in_login_step[0] and policy.allows(method, url):
+            route.continue_()
+        else:
+            if not in_login_step[0]:
+                policy.refuse(method, url, "write request outside a login step")
+            route.abort("blockedbyclient")
+
+    context.route("**/*", _guard)
+    return policy
+
+
+def arm_login(
+    context: BrowserContext,
+    page: Page,
+    password_box: Locator,
+    danger_keywords: tuple[str, ...],
+) -> str | None:
+    """Arm the login allowance from the form that holds `password_box`.
+
+    Returns None when armed (or when this context has no guard, i.e. a write flow) and a
+    refusal reason otherwise: not a password box, form posts to another origin, danger word.
+    """
+    policy = policy_for(context)
+    if policy is None:
+        return None
+    info = password_box.evaluate(
+        "el => ({type: (el.getAttribute('type') || '').toLowerCase(),"
+        " action: el.form ? el.form.action : ''})"
+    )
+    if not isinstance(info, dict) or info.get("type") != "password":
+        return "credentials may only arm a login from a password box"
+    action = str(info.get("action") or page.url)
+    if _origin_of(action) != _origin_of(page.url):
+        return "login form posts to another origin than the page"
+    return policy.arm(_origin_of(action), urlsplit(action).path, danger_keywords)
+
+
+def open_login_window(context: BrowserContext) -> None:
+    policy = policy_for(context)
+    if policy is not None:
+        policy.open_window()
+
+
+def open_human_window(context: BrowserContext, page: Page) -> None:
+    """Allow the POST targets of the forms on the page a person is about to work on."""
+    policy = policy_for(context)
+    if policy is None:
+        return
+    actions = page.evaluate(
+        "() => Array.from(document.forms)"
+        ".filter(f => (f.method || 'get').toLowerCase() === 'post').map(f => f.action)"
+    )
+    origin = _origin_of(page.url)
+    paths = {
+        urlsplit(str(a)).path
+        for a in (actions if isinstance(actions, list) else [])
+        if _origin_of(str(a)) == origin
+    }
+    policy.open_human_window(origin, paths)
+
+
+def close_policy(context: BrowserContext) -> None:
+    policy = policy_for(context)
+    if policy is not None:
+        policy.close()

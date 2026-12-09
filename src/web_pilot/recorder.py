@@ -30,6 +30,13 @@ from web_pilot.flow import (
 )
 from web_pilot.hitl import detect_human_needed
 from web_pilot.llm import ModelNotConfiguredError, OpenAICompatClient
+from web_pilot.net_guard import (
+    arm_login,
+    close_policy,
+    install_readonly_guard,
+    open_login_window,
+    policy_for,
+)
 from web_pilot.sanitize import sanitize_error, scrub_secrets
 from web_pilot.snapshot import InteractiveElement, capture_page_snapshot
 
@@ -319,6 +326,12 @@ def record_flow(
         browser = _launch_chromium(pw, headless=headless)
         try:
             context = browser.new_context(accept_downloads=True)
+            # P1-WP2: a readonly recording reaches the target site with zero write requests;
+            # the only exception is the credential form's own login POST (see net_guard).
+            in_login = [False]
+            login_armed = False
+            if level == "readonly":
+                install_readonly_guard(context, in_login)
             page = context.new_page()
             page.goto(resolved_start_url, wait_until="domcontentloaded", timeout=10000)
             if not _is_site_allowed(page.url, sites_tuple):
@@ -483,8 +496,17 @@ def record_flow(
                                 model_calls=model_calls,
                                 error="human rejected write confirmation",
                             )
-                    loc.click(timeout=5000)
-                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                    if login_armed:
+                        in_login[0] = True
+                        open_login_window(context)
+                    try:
+                        loc.click(timeout=5000)
+                        page.wait_for_load_state("domcontentloaded", timeout=5000)
+                    finally:
+                        if login_armed:
+                            in_login[0] = False
+                            close_policy(context)
+                            login_armed = False
                     # M7: re-verify page.url immediately after click
                     if not _is_site_allowed(page.url, sites_tuple):
                         return RecordResult(
@@ -546,6 +568,10 @@ def record_flow(
                         )
                     live_val = _resolve_value_for_live_exec(val_expr, sample_inputs, creds)
                     loc.fill(live_val, timeout=5000)
+                    if "{cred:" in val_expr and policy_for(context) is not None:
+                        # Only a password box of a form with its own target arms the login POST.
+                        if arm_login(context, page, loc, danger_keywords) is None:
+                            login_armed = True
                     if not _is_site_allowed(page.url, sites_tuple):
                         return RecordResult(
                             status="blocked",
@@ -736,10 +762,7 @@ def record_flow(
                                     reason=ReasonCode.DANGER_BLOCKED,
                                     step_screenshots=screenshots,
                                     model_calls=model_calls,
-                                    error=(
-                                        "该流程只读，已拦截危险翻页动作"
-                                        f"（命中词：{next_hit}）"
-                                    ),
+                                    error=(f"该流程只读，已拦截危险翻页动作（命中词：{next_hit}）"),
                                 )
                             if confirm_hook is None:
                                 return RecordResult(

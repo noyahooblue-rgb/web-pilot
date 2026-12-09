@@ -30,6 +30,13 @@ from web_pilot.flow import (
     matches_danger_keyword,
 )
 from web_pilot.hitl import detect_human_needed
+from web_pilot.net_guard import (
+    arm_login,
+    close_policy,
+    install_readonly_guard,
+    open_human_window,
+    open_login_window,
+)
 from web_pilot.sanitize import sanitize_error, scrub_secrets
 
 _VAR_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_.:-]+)\}")
@@ -356,15 +363,8 @@ def run(
         context: BrowserContext = browser.new_context(**ctx_kwargs)
         in_login_step = [False]
         if flow.level == "readonly":
-            # S4 network-level readonly fallback: block non-GET/HEAD/OPTIONS outside login steps.
-            def _readonly_route_guard(route: Any) -> None:
-                method = str(route.request.method).upper()
-                if method not in {"GET", "HEAD", "OPTIONS"} and not in_login_step[0]:
-                    route.abort("blockedbyclient")
-                else:
-                    route.continue_()
-
-            context.route("**/*", _readonly_route_guard)
+            # S4 network-level readonly fallback (shared implementation, see net_guard).
+            install_readonly_guard(context, in_login_step)
         if context_setup_hook is not None:
             context_setup_hook(context, in_login_step)
 
@@ -595,7 +595,11 @@ def _execute_step(
                 )
                 if hitl is not None:
                     if human_continue_hook is not None:
-                        human_continue_hook(page, hitl.kind)
+                        open_human_window(context, page)
+                        try:
+                            human_continue_hook(page, hitl.kind)
+                        finally:
+                            close_policy(context)
                     else:
                         return _finish(
                             "human_needed",
@@ -616,6 +620,7 @@ def _execute_step(
                         )
                         u_loc.fill(u_val, timeout=step_timeout)
 
+                    password_box: Any = None
                     if step.password_target and step.password is not None:
                         p_loc, idx = _resolve_locator(page, step.password_target)
                         if p_loc is None:
@@ -628,6 +633,7 @@ def _execute_step(
                             step.password, inputs=inputs, step_outputs=step_outputs, creds=creds
                         )
                         p_loc.fill(p_val, timeout=step_timeout)
+                        password_box = p_loc
 
                     if step.submit_target:
                         s_loc, idx = _resolve_locator(page, step.submit_target)
@@ -637,8 +643,17 @@ def _execute_step(
                             )
                         if idx > 0:
                             degraded, degraded_idx = True, idx
-                        s_loc.click(timeout=step_timeout)
-                        page.wait_for_load_state("domcontentloaded", timeout=step_timeout)
+                        # The login POST is allowed only to the credential form's own target.
+                        if password_box is not None:
+                            refusal = arm_login(context, page, password_box, flow.danger_keywords)
+                            if refusal is not None:
+                                return _finish("blocked", ReasonCode.DANGER_BLOCKED, refusal)
+                        open_login_window(context)
+                        try:
+                            s_loc.click(timeout=step_timeout)
+                            page.wait_for_load_state("domcontentloaded", timeout=step_timeout)
+                        finally:
+                            close_policy(context)
 
                     # Re-check HITL after submitting login (e.g. redirected to 2FA/CAPTCHA)
                     post_hitl = detect_human_needed(
@@ -648,7 +663,11 @@ def _execute_step(
                     )
                     if post_hitl is not None:
                         if human_continue_hook is not None:
-                            human_continue_hook(page, post_hitl.kind)
+                            open_human_window(context, page)
+                            try:
+                                human_continue_hook(page, post_hitl.kind)
+                            finally:
+                                close_policy(context)
                         else:
                             return _finish(
                                 "human_needed",

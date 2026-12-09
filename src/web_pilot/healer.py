@@ -41,6 +41,7 @@ from web_pilot.llm import (
     ModelNotConfiguredError,
     OpenAICompatClient,
 )
+from web_pilot.net_guard import install_readonly_guard
 from web_pilot.sanitize import sanitize_error, scrub_secrets
 from web_pilot.snapshot import PageSnapshot, capture_page_snapshot
 
@@ -87,7 +88,7 @@ _HEAL_TOOLS: list[dict[str, Any]] = [
                     },
                     "rationale": {
                         "type": "string",
-                        "description": "Short explanation of the UI change and patch."
+                        "description": "Short explanation of the UI change and patch.",
                     },
                 },
                 "required": ["rationale"],
@@ -164,9 +165,7 @@ class HealProposal:
         }
 
     @classmethod
-    def from_dict(
-        cls, data: dict[str, Any], *, proposal_path: str | None = None
-    ) -> HealProposal:
+    def from_dict(cls, data: dict[str, Any], *, proposal_path: str | None = None) -> HealProposal:
         return cls(
             proposal_id=str(data["proposal_id"]),
             status=str(data["status"]),
@@ -237,16 +236,8 @@ def _is_write_step(step: FlowStep, danger_keywords: tuple[str, ...]) -> bool:
 
 
 def _install_no_write_route_guard(context: BrowserContext, in_login_step: list[bool]) -> None:
-    """Block all non-GET/HEAD/OPTIONS requests outside login steps during healing."""
-
-    def _guard(route: Any) -> None:
-        method = str(route.request.method).upper()
-        if method not in {"GET", "HEAD", "OPTIONS"} and not in_login_step[0]:
-            route.abort("blockedbyclient")
-            return
-        route.continue_()
-
-    context.route("**/*", _guard)
+    """Block all non-GET/HEAD/OPTIONS requests outside the login allowance during healing."""
+    install_readonly_guard(context, in_login_step)
 
 
 def _capture_failure_state(
@@ -361,7 +352,7 @@ def _verify_write_flow_safe(
                     # without clicking or submitting anything.
                     if step.id == healed_step_id and step.target:
                         loc, _idx = _resolve_locator(page, step.target)
-                        err = 'no candidate matched'
+                        err = "no candidate matched"
                         if loc is None:
                             return (
                                 False,
@@ -467,6 +458,30 @@ def _build_step_context(flow: FlowDefinition, failed_step_id: str) -> dict[str, 
     }
 
 
+def _danger_candidate_reason(
+    original_step: dict[str, Any],
+    new_target: list[Any],
+    danger_keywords: tuple[str, ...],
+) -> str | None:
+    """Refusal text if a click candidate names a danger word and no human confirms the step.
+
+    Applies to every flow level: a heal must never turn a harmless click into a dangerous
+    one. A step that already carries confirm: human keeps being reviewed by a person.
+    """
+    if original_step.get("action") != "click" or original_step.get("confirm") == "human":
+        return None
+    for cand in new_target:
+        if not isinstance(cand, dict):
+            continue
+        for field_name in ("name", "value"):
+            val = cand.get(field_name)
+            if isinstance(val, str):
+                hit = matches_danger_keyword(val, danger_keywords)
+                if hit is not None:
+                    return f"heal blocked danger target '{val}' (keyword '{hit}')"
+    return None
+
+
 def _apply_patch_to_raw(
     raw_flow: dict[str, Any],
     flow: FlowDefinition,
@@ -519,6 +534,9 @@ def _apply_patch_to_raw(
                                 ReasonCode.DANGER_BLOCKED,
                                 f"readonly heal blocked danger target '{val}' (keyword '{hit}')",
                             )
+        danger_reason = _danger_candidate_reason(failed_raw, new_target, flow.danger_keywords)
+        if danger_reason is not None:
+            return None, ReasonCode.DANGER_BLOCKED, danger_reason
         failed_raw["target"] = new_target
 
     if "expect" in patch_args and patch_args["expect"] is not None:
@@ -590,10 +608,33 @@ def _apply_patch_to_raw(
                     f"cannot patch non-following step '{uid}'",
                 )
             u_idx = step_ids.index(uid)
-            merged = dict(steps_raw[u_idx])
+            original = steps_raw[u_idx]
+            # A patch to a step after the failed one may re-aim it (target) and re-state what
+            # it expects. Any other field that is not exactly what it already is: refuse.
             for k, v in upd.items():
-                if k != "id":
-                    merged[k] = v
+                if k in {"id", "target", "expect"}:
+                    continue
+                if k not in original or original[k] != v:
+                    return (
+                        None,
+                        ReasonCode.INVALID_FLOW,
+                        f"patch to following step '{uid}' may only change target/expect, not '{k}'",
+                    )
+            merged = dict(original)
+            if "target" in upd:
+                new_following_target = upd["target"]
+                if not isinstance(new_following_target, list) or not new_following_target:
+                    return None, ReasonCode.INVALID_FLOW, "target must be a non-empty list"
+                danger_reason = _danger_candidate_reason(
+                    original, new_following_target, flow.danger_keywords
+                )
+                if danger_reason is not None:
+                    return None, ReasonCode.DANGER_BLOCKED, danger_reason
+                merged["target"] = new_following_target
+            if "expect" in upd:
+                if not isinstance(upd["expect"], dict):
+                    return None, ReasonCode.INVALID_FLOW, "expect must be an object"
+                merged["expect"] = upd["expect"]
             steps_raw[u_idx] = merged
 
     if inserted_steps:
