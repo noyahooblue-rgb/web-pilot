@@ -147,6 +147,8 @@ class RunResult:
     failed_step_id: str | None = None
     error: str = ""
     model_calls: int = 0
+    fast_path: str = "off"  # off | http | fallback
+    fast_path_fallback_reason: str = ""
 
 
 def _is_site_allowed(url: str, allowed_sites: tuple[str, ...]) -> bool:

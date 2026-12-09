@@ -208,6 +208,7 @@ class FlowDefinition:
     hitl_selectors: tuple[str, ...] = ()
     hitl_keywords: tuple[str, ...] = ()
     evidence_screenshots: str | None = None
+    fast_path: str | None = None
     steps: tuple[FlowStep, ...] = ()
 
     @property
@@ -231,6 +232,10 @@ def matches_danger_keyword(
         if kw.lower() in low:
             return kw
     return None
+
+
+def _fast_path_installed() -> bool:
+    return True
 
 
 _LOGIN_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$")
