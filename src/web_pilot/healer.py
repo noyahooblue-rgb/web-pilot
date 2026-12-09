@@ -45,7 +45,7 @@ from web_pilot.llm import (
 )
 from web_pilot.net_guard import install_readonly_guard
 from web_pilot.sanitize import sanitize_error, scrub_secrets
-from web_pilot.site_gate import new_gated_context
+from web_pilot.site_gate import close_gated, new_gated_context
 from web_pilot.snapshot import PageSnapshot, capture_page_snapshot
 
 _HEAL_TOOLS: list[dict[str, Any]] = [
@@ -326,10 +326,7 @@ def _capture_failure_state(
             )
             return snap, before_name, ""
         finally:
-            try:
-                context.close()
-            except Exception:
-                pass
+            close_gated(context)
 
 
 def _verify_write_flow_safe(
@@ -428,10 +425,7 @@ def _verify_write_flow_safe(
                 after_name = None
             return True, "write flow verified cleanly (no write step reached)", after_name
         finally:
-            try:
-                context.close()
-            except Exception:
-                pass
+            close_gated(context)
 
 
 def _build_step_context(flow: FlowDefinition, failed_step_id: str) -> dict[str, Any]:

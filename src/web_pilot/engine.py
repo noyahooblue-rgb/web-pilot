@@ -48,7 +48,7 @@ from web_pilot.net_guard import (
     policy_for,
 )
 from web_pilot.sanitize import sanitize_error, scrub_secrets
-from web_pilot.site_gate import gate_for, is_site_allowed, new_gated_context
+from web_pilot.site_gate import close_gated, gate_for, is_site_allowed, new_gated_context
 
 _VAR_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_.:-]+)\}")
 
@@ -528,7 +528,7 @@ def run(
             # S4 network-level readonly fallback (shared implementation, see net_guard).
             install_readonly_guard(context, in_login_step)
             if policy_for(context) is None:
-                context.close()
+                close_gated(context)
                 raise RuntimeError("network guard is not installed on the run's context")
         if context_setup_hook is not None:
             context_setup_hook(context, in_login_step)
@@ -604,14 +604,8 @@ def run(
                         step_outputs[step.output_key] = step_ev.output
             refused = _refused(context)
         finally:
-            gate = gate_for(context)
-            try:
-                context.close()
-            except Exception:
-                # a browser that died under the run: the run's own error is the one to report
-                pass
-            if gate is not None:
-                gate.close()
+            # a browser that died under the run: the run's own error is the one to report
+            close_gated(context)
 
     return RunResult(
         status="passed",

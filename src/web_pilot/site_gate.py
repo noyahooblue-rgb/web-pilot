@@ -42,6 +42,7 @@ from web_pilot.net_guard import BlockedRequest, record_target
 SITE_BLOCKED = "SITE_BLOCKED"
 CONNECT_TIMEOUT = 30.0
 IDLE_TIMEOUT = 300.0
+CLIENT_TIMEOUT = 60.0  # a client connection that sends nothing for this long is closed
 _HOP_BY_HOP = frozenset(
     {"connection", "proxy-connection", "keep-alive", "proxy-authorization", "te", "upgrade"}
 )
@@ -154,9 +155,14 @@ def _is_loopback(host: str) -> bool:
     if h == "localhost" or h.endswith(".localhost"):
         return True
     try:
-        return ipaddress.ip_address(h).is_loopback
+        addr = ipaddress.ip_address(h)
     except ValueError:
         return False
+    if addr.is_loopback:
+        return True
+    # ::ffff:127.0.0.1 is loopback; older Python versions answer False for it
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return bool(mapped is not None and mapped.is_loopback)
 
 
 def _upstream_proxy(scheme: str, host: str) -> tuple[str, int, str] | None:
@@ -280,6 +286,19 @@ def gate_for(context: BrowserContext) -> SiteGate | None:
     return _GATES.get(context)
 
 
+def close_gated(context: Any) -> None:
+    """Close `context`, then its gate, in this order. The gate is closed even when closing the
+    context fails (a browser that died under the run): never left to the context's close event."""
+    gate = _GATES.get(context)
+    try:
+        context.close()
+    except Exception:
+        pass
+    finally:
+        if gate is not None:
+            gate.close()
+
+
 MAX_LINE = 65536
 _FRAMING = frozenset({"content-length", "transfer-encoding"})
 _CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,16}")
@@ -319,6 +338,7 @@ def _request_framing(headers: Any) -> _Framing:
 def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = CLIENT_TIMEOUT  # socketserver applies it to the client connection
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
@@ -420,9 +440,16 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
                 self._bad_gateway()
                 return
             try:
+                # hop-by-hop: the fixed set plus every header the client names in Connection
+                named = {
+                    v.strip().lower()
+                    for raw in self.headers.get_all("Connection") or []
+                    for v in raw.split(",")
+                }
+                drop = _HOP_BY_HOP | _FRAMING | named
                 lines = [f"{method} {target} HTTP/1.1"]
                 for name, value in self.headers.items():
-                    if name.lower() not in _HOP_BY_HOP | _FRAMING:
+                    if name.lower() not in drop:
                         lines.append(f"{name}: {value}")
                 if framing.length is not None:
                     lines.append(f"Content-Length: {framing.length}")

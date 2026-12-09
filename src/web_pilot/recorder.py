@@ -38,7 +38,7 @@ from web_pilot.net_guard import (
     policy_for,
 )
 from web_pilot.sanitize import sanitize_error, scrub_secrets
-from web_pilot.site_gate import new_gated_context
+from web_pilot.site_gate import close_gated, new_gated_context
 from web_pilot.snapshot import InteractiveElement, capture_page_snapshot
 
 RECORDER_TOOLS: list[dict[str, Any]] = [
@@ -340,6 +340,7 @@ def record_flow(
 
     with sync_playwright() as pw:
         browser = _launch_chromium(pw, headless=headless)
+        context: Any = None
         try:
             # WB6: the allowlist holds before any request (redirect hops, subresources).
             context = new_gated_context(browser, sites_tuple, accept_downloads=True)
@@ -878,8 +879,9 @@ def record_flow(
                         }
                     )
 
-            context.close()
         finally:
+            if context is not None:
+                close_gated(context)
             browser.close()
 
     flow_data: dict[str, Any] = {

@@ -21,7 +21,6 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -334,11 +333,10 @@ class _FakeContext:
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_close_gated_always_closes_the_gate(fail: bool) -> None:
-    close_gated: Any = getattr(site_gate, "close_gated")  # noqa: B009 - added by the fix
     ctx = _FakeContext(fail)
     gate = SiteGate(("127.0.0.1",))
     site_gate._GATES[ctx] = gate  # type: ignore[index]
-    close_gated(ctx)
+    site_gate.close_gated(ctx)
     assert ctx.closed
     assert gate._closed
 
