@@ -24,6 +24,7 @@ from web_pilot.engine import (
     _resolve_locator,
     run,
 )
+from web_pilot.evidence import take_screenshot
 from web_pilot.flow import (
     FlowDefinition,
     FlowStep,
@@ -303,7 +304,7 @@ def _capture_failure_state(
 
             before_path = ev_dir / f"heal_{failed_step_id}_before.png"
             try:
-                page.screenshot(path=str(before_path))
+                take_screenshot(page, before_path, secrets=secrets)
                 before_name: str | None = before_path.name
             except Exception:
                 before_name = None
@@ -369,7 +370,7 @@ def _verify_write_flow_safe(
                             )
                     after_path = ev_dir / f"heal_{healed_step_id}_after.png"
                     try:
-                        page.screenshot(path=str(after_path))
+                        take_screenshot(page, after_path, secrets=secrets)
                         after_name: str | None = after_path.name
                     except Exception:
                         after_name = None
@@ -409,7 +410,7 @@ def _verify_write_flow_safe(
 
             after_path = ev_dir / f"heal_{healed_step_id}_after.png"
             try:
-                page.screenshot(path=str(after_path))
+                take_screenshot(page, after_path, secrets=secrets)
                 after_name = after_path.name
             except Exception:
                 after_name = None
@@ -698,7 +699,13 @@ def heal_flow(
         pre_dir = wd / "pre_heal_run"
         if flow.level == "readonly":
             failed_run = run(
-                flow, run_inputs, creds, pre_dir, headless=headless, timeout_ms=timeout_ms
+                flow,
+                run_inputs,
+                creds,
+                pre_dir,
+                headless=headless,
+                timeout_ms=timeout_ms,
+                evidence_screenshots="all",
             )
         else:
             # For write flows without a prior failed_run, run safe check stopping before writes
@@ -710,6 +717,7 @@ def heal_flow(
                 headless=headless,
                 timeout_ms=timeout_ms,
                 stop_before_confirm=True,
+                evidence_screenshots="all",
             )
 
     if failed_run.status == "passed":
@@ -877,6 +885,7 @@ def heal_flow(
                 headless=headless,
                 timeout_ms=timeout_ms,
                 context_setup_hook=_install_no_write_route_guard,
+                evidence_screenshots="all",
             )
             verified = v_res.status == "passed"
             v_note = (

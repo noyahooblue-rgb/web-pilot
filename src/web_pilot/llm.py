@@ -97,7 +97,8 @@ class OpenAICompatClient:
         thinking: bool | None = None,
         max_tokens: int | None = None,
     ) -> ModelResponse:
-        secret_tuple = tuple(s for s in secrets if s)
+        # the API key must never survive into an error text, whatever the caller passed
+        secret_tuple = tuple(s for s in (*secrets, self.config.api_key) if s)
         scrubbed_messages: list[dict[str, Any]] = []
         for msg in messages:
             cleaned = _scrub_payload_obj(msg, secret_tuple)
