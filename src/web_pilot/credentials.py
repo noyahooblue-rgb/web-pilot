@@ -6,6 +6,7 @@ import base64
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import sys
 import time
@@ -17,6 +18,8 @@ from typing import Any
 from cryptography.fernet import Fernet, InvalidToken
 
 from web_pilot.sanitize import sanitize_error
+
+_log = logging.getLogger("web_pilot.credentials")
 
 
 class CredentialError(RuntimeError):
@@ -152,8 +155,46 @@ def _default_key_path(target_path: Path) -> Path:
     return key_dir / f"{target_path.stem}-{digest}.key"
 
 
+# Encrypted files start with a versioned header: 3 magic bytes, 1 version byte, 1 backend byte
+# ("D" = Windows DPAPI, "F" = Fernet key file), then the ciphertext. The two older text prefixes
+# are still READ (once) and are always rewritten in this format; nothing ever writes them again.
+_MAGIC = b"WPE"
+_FORMAT_VERSION = 1
+_HEADER = _MAGIC + bytes([_FORMAT_VERSION])
+_TAG_DPAPI = b"D"
+_TAG_FERNET = b"F"
+_LEGACY_DPAPI = b"DPAPI:"
+_LEGACY_FERNET = b"FERNET:"
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write `data` so that a crash leaves either the old file or the new one, never a mix."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    if sys.platform != "win32":
+        os.chmod(path, 0o600)
+
+
 class _CipherBackend:
-    """Encrypts/decrypts bytes using Windows DPAPI or Fernet file-key fallback."""
+    """Encrypts/decrypts bytes using Windows DPAPI or Fernet file-key fallback.
+
+    DPAPI uses the user scope of the account the process runs as: a service must run as the
+    dedicated account that also set the credentials up (the machine scope is deliberately not
+    used, any local account could read it).
+    """
 
     def __init__(self, key_path: Path, force_fernet: bool = False) -> None:
         self._key_path = key_path
@@ -183,18 +224,44 @@ class _CipherBackend:
 
     def encrypt(self, data: bytes) -> bytes:
         if self._use_dpapi:
-            return b"DPAPI:" + base64.b64encode(_dpapi_encrypt(data))
-        return b"FERNET:" + self._get_fernet().encrypt(data)
+            return _HEADER + _TAG_DPAPI + _dpapi_encrypt(data)
+        return _HEADER + _TAG_FERNET + self._get_fernet().encrypt(data)
+
+    def _fernet_decrypt(self, token: bytes) -> bytes:
+        try:
+            return self._get_fernet().decrypt(token)
+        except InvalidToken as exc:
+            raise CredentialError("failed to decrypt stored secret blob") from exc
+
+    def decrypt_ex(self, blob: bytes) -> tuple[bytes, bool]:
+        """Return (plaintext, needs_rewrite). `needs_rewrite` is True for the old formats."""
+        if blob.startswith(_MAGIC):
+            version = blob[3:4]
+            if version != bytes([_FORMAT_VERSION]):
+                raise CredentialError("unsupported encrypted file version")
+            tag, body = blob[4:5], blob[5:]
+            if tag == _TAG_DPAPI:
+                return _dpapi_decrypt(body), False
+            if tag == _TAG_FERNET:
+                return self._fernet_decrypt(body), False
+            raise CredentialError("unrecognized encrypted blob format")
+        if blob.startswith(_LEGACY_DPAPI):
+            return _dpapi_decrypt(base64.b64decode(blob[len(_LEGACY_DPAPI) :])), True
+        if blob.startswith(_LEGACY_FERNET):
+            return self._fernet_decrypt(blob[len(_LEGACY_FERNET) :]), True
+        raise CredentialError("unrecognized encrypted blob format")
 
     def decrypt(self, blob: bytes) -> bytes:
-        if blob.startswith(b"DPAPI:"):
-            return _dpapi_decrypt(base64.b64decode(blob[6:]))
-        if blob.startswith(b"FERNET:"):
-            try:
-                return self._get_fernet().decrypt(blob[7:])
-            except InvalidToken as exc:
-                raise CredentialError("failed to decrypt stored secret blob") from exc
-        raise CredentialError("unrecognized encrypted blob format")
+        return self.decrypt_ex(blob)[0]
+
+    def note_migrated_from_fernet(self) -> None:
+        """Log (never delete) the old key file once a file moved from Fernet to DPAPI."""
+        if self._use_dpapi and self._key_path.exists():
+            _log.warning(
+                "storage migrated from the key file to DPAPI; the old key file '%s' is no "
+                "longer needed for it and can be removed by hand once nothing else uses it",
+                self._key_path.name,
+            )
 
 
 class LocalEncryptedCredentialStore(CredentialProvider):
@@ -223,21 +290,32 @@ class LocalEncryptedCredentialStore(CredentialProvider):
         return self._cipher._key_path
 
     def _load_all(self) -> dict[str, str]:
+        legacy = False
+        legacy_was_fernet = False
         try:
-            raw = self._cipher.decrypt(self._store_path.read_bytes())
+            blob = self._store_path.read_bytes()
+            legacy_was_fernet = blob.startswith(_LEGACY_FERNET)
+            raw, legacy = self._cipher.decrypt_ex(blob)
             data = json.loads(raw.decode("utf-8"))
         except Exception as exc:
             raise CredentialError(sanitize_error(f"cannot read credential store: {exc}")) from exc
         if not isinstance(data, dict):
             raise CredentialError("corrupted credential store payload")
-        return {str(k): str(v) for k, v in data.items()}
+        loaded = {str(k): str(v) for k, v in data.items()}
+        if legacy:
+            # Read once in the old format, from now on only in the new one.
+            self._cache = loaded
+            try:
+                self._save_all()
+            except OSError:
+                return loaded
+            if legacy_was_fernet:
+                self._cipher.note_migrated_from_fernet()
+        return loaded
 
     def _save_all(self) -> None:
-        self._store_path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(self._cache, ensure_ascii=False).encode("utf-8")
-        self._store_path.write_bytes(self._cipher.encrypt(payload))
-        if sys.platform != "win32":
-            os.chmod(self._store_path, 0o600)
+        _atomic_write(self._store_path, self._cipher.encrypt(payload))
 
     def set(self, ref: str, value: str) -> None:
         self._cache[ref] = value
@@ -273,23 +351,30 @@ class EncryptedStorageStateVault:
         return self._cipher._key_path
 
     def save(self, state: dict[str, Any], *, now: float | None = None) -> None:
-        self._state_path.parent.mkdir(parents=True, exist_ok=True)
         ts = time.time() if now is None else now
         envelope = {"saved_at": ts, "state": state}
         raw = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
-        self._state_path.write_bytes(self._cipher.encrypt(raw))
-        if sys.platform != "win32":
-            os.chmod(self._state_path, 0o600)
+        _atomic_write(self._state_path, self._cipher.encrypt(raw))
 
     def load(self, *, now: float | None = None) -> dict[str, Any] | None:
         if not self._state_path.exists():
             return None
         ts = time.time() if now is None else now
         try:
-            raw = self._cipher.decrypt(self._state_path.read_bytes())
+            blob = self._state_path.read_bytes()
+            raw, legacy = self._cipher.decrypt_ex(blob)
             envelope = json.loads(raw.decode("utf-8"))
         except Exception:
             return None
+        if legacy:
+            # Read once in the old format, from now on only in the new one.
+            try:
+                _atomic_write(self._state_path, self._cipher.encrypt(raw))
+            except OSError:
+                pass
+            else:
+                if blob.startswith(_LEGACY_FERNET):
+                    self._cipher.note_migrated_from_fernet()
         saved_at = float(envelope.get("saved_at", 0.0))
         if self._ttl_seconds >= 0 and (ts - saved_at) > self._ttl_seconds:
             return None

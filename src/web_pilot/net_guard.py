@@ -120,6 +120,11 @@ class LoginPolicy:
             self._opened_at = None
             self._used = 0
 
+    @property
+    def in_human_window(self) -> bool:
+        with self._lock:
+            return self._mode == "human"
+
     # -- decisions -------------------------------------------------------------------------
     def refuse(self, method: str, url: str, reason: str) -> None:
         parts = urlsplit(url)
@@ -183,10 +188,10 @@ def install_readonly_guard(
         url = str(request.url)
         if method in SAFE_METHODS:
             route.continue_()
-        elif in_login_step[0] and policy.allows(method, url):
+        elif (in_login_step[0] or policy.in_human_window) and policy.allows(method, url):
             route.continue_()
         else:
-            if not in_login_step[0]:
+            if not (in_login_step[0] or policy.in_human_window):
                 policy.refuse(method, url, "write request outside a login step")
             route.abort("blockedbyclient")
 

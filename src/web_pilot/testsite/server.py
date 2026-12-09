@@ -215,6 +215,15 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/to-2fa":
+                # A harmless-looking link that leads to a second-factor page (WB2a tests).
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body>"
+                    "<h1>虚构中转页</h1><a id='go-on' href='/login-2fa'>继续</a>"
+                    "</body></html>"
+                )
+                return
+
             if path == "/ajax-write":
                 # A button WITHOUT any danger word whose click fires an AJAX write (WB1 tests).
                 self._send_html(
