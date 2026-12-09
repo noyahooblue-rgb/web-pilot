@@ -9,17 +9,11 @@ from __future__ import annotations
 
 import socket
 from collections.abc import Iterator
-from typing import Any
 
 import pytest
 
-from web_pilot import site_gate
-from web_pilot.site_gate import SiteGate, is_site_allowed
+from web_pilot.site_gate import SiteGate, connect_allowed, is_site_allowed
 from web_pilot.testsite import FictionalTestSite
-
-
-def connect_allowed(*args: Any) -> Any:
-    return getattr(site_gate, "connect_allowed")(*args)  # noqa: B009 - added by the fix
 
 
 @pytest.fixture()

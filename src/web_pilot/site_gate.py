@@ -30,6 +30,7 @@ import threading
 import urllib.parse
 import urllib.request
 import weakref
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -45,27 +46,105 @@ _HOP_BY_HOP = frozenset(
 )
 
 
-def is_site_allowed(url: str, allowed_sites: tuple[str, ...]) -> bool:
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+@dataclass(frozen=True)
+class _SiteRule:
+    scheme: str | None  # None: http and https
+    host: str  # lower case, IPv6 without brackets
+    port: int | None  # None: any port (only when the entry names no scheme and no port)
+    is_ip: bool
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_rule(entry: str) -> _SiteRule | None:
+    """An allowlist entry: ``host``, ``host:port``, ``scheme://host`` or ``scheme://host:port``.
+
+    A scheme without a port means that scheme's default port. Entries that cannot be parsed
+    allow nothing.
+    """
+    raw = entry.strip().lower()
+    if not raw:
+        return None
+    scheme: str | None = None
+    if "://" in raw:
+        scheme = raw.split("://", 1)[0]
+        if scheme not in _DEFAULT_PORTS:
+            return None
+        parts = urllib.parse.urlsplit(raw)
+    else:
+        parts = urllib.parse.urlsplit("//" + raw)
+    if parts.username is not None or parts.password is not None:
+        return None
+    host = parts.hostname or ""
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if port is None and scheme is not None:
+        port = _DEFAULT_PORTS[scheme]
+    return _SiteRule(scheme, host, port, _is_ip(host))
+
+
+def _host_matches(rule: _SiteRule, host: str) -> bool:
+    if host == rule.host:
+        return True
+    # names have subdomains; IP literals do not (evil.127.0.0.1 is a name, not 127.0.0.1)
+    return not rule.is_ip and not _is_ip(host) and host.endswith("." + rule.host)
+
+
+def _rules(allowed_sites: tuple[str, ...] | list[str]) -> list[_SiteRule]:
+    return [r for r in (_parse_rule(s) for s in allowed_sites) if r is not None]
+
+
+def is_site_allowed(url: str, allowed_sites: tuple[str, ...] | list[str]) -> bool:
+    """May a request to `url` go out? Scheme and port are matched when an entry names them."""
     if not url or url in {"about:blank", "chrome://newtab/"}:
         return True
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in {"http", "https"}:
+    scheme = parsed.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
         return False
     host = (parsed.hostname or "").lower()
-    netloc = parsed.netloc.lower()
     if not host:
         return False
-    for raw_site in allowed_sites:
-        s = raw_site.strip().lower()
-        if s.startswith("http://") or s.startswith("https://"):
-            sp = urllib.parse.urlsplit(s)
-            s_host = (sp.hostname or "").lower()
-            s_netloc = sp.netloc.lower()
-            if netloc == s_netloc or host == s_host or host.endswith("." + s_host):
-                return True
-        else:
-            if netloc == s or host == s or host.endswith("." + s):
-                return True
+    try:
+        port = parsed.port or _DEFAULT_PORTS[scheme]
+    except ValueError:
+        return False
+    for rule in _rules(allowed_sites):
+        if rule.scheme is not None and rule.scheme != scheme:
+            continue
+        if rule.port is not None and rule.port != port:
+            continue
+        if _host_matches(rule, host):
+            return True
+    return False
+
+
+def connect_allowed(host: str, port: int, allowed_sites: tuple[str, ...] | list[str]) -> bool:
+    """May a tunnel (CONNECT) to host:port be opened? Port 443 for an allowed host, any other
+    port only when an entry for that host names it explicitly."""
+    h = host.strip("[]").lower()
+    if not h:
+        return False
+    for rule in _rules(allowed_sites):
+        if not _host_matches(rule, h):
+            continue
+        if port == 443 and rule.scheme in (None, "https") and rule.port in (None, 443):
+            return True
+        if port != 443 and rule.port == port:
+            return True
     return False
 
 
@@ -144,6 +223,9 @@ class SiteGate:
 
     def allows(self, url: str) -> bool:
         return is_site_allowed(url, self._sites)
+
+    def allows_tunnel(self, host: str, port: int) -> bool:
+        return connect_allowed(host, port, self._sites)
 
     def refuse(self, method: str, target: str) -> None:
         with self._lock:
@@ -224,7 +306,7 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
             host, port = _split_host_port(self.path, 443)
             shown = host if ":" not in host else f"[{host}]"
             origin = f"https://{shown}" + ("" if port == 443 else f":{port}")
-            if not gate.allows(origin + "/"):
+            if not gate.allows_tunnel(host, port):
                 self._deny("CONNECT", origin)
                 return
             try:
