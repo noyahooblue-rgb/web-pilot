@@ -10,6 +10,9 @@ from pathlib import Path
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
+
+from web_pilot.engine import _launch_chromium
+from web_pilot.flow import DEFAULT_DANGER_KEYWORDS
 from web_pilot.net_guard import (
     LoginPolicy,
     arm_login,
@@ -18,9 +21,6 @@ from web_pilot.net_guard import (
     open_login_window,
     policy_for,
 )
-
-from web_pilot.engine import _launch_chromium
-from web_pilot.flow import DEFAULT_DANGER_KEYWORDS
 from web_pilot.testsite import FictionalTestSite
 
 ORIGIN = "http://127.0.0.1:5555"
