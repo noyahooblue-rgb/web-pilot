@@ -37,7 +37,12 @@ _BLOCK_TAGS = frozenset({"br", "p", "div", "li", "ul", "ol", "table", "tr", "pre
 
 
 class FastPathBlocked(RuntimeError):
-    """The request must not be made at all."""
+    """The request must not be made at all. Final: the run ends as blocked, no browser retry."""
+
+    def __init__(self, message: str, *, reason: str = "SITE_BLOCKED", step_id: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason  # SITE_BLOCKED | DANGER_BLOCKED
+        self.step_id = step_id
 
 
 class FastPathFallback(RuntimeError):
@@ -132,7 +137,7 @@ class FastHttpClient:
         text = urllib.parse.unquote(f"{parts.path}?{parts.query}")
         hit = matches_danger_keyword(text, self._danger)
         if hit is not None:
-            raise FastPathBlocked(f"url contains the danger word '{hit}'")
+            raise FastPathBlocked(f"url contains the danger word '{hit}'", reason="DANGER_BLOCKED")
 
     def get(self, url: str) -> FastResponse:
         current = url
@@ -153,7 +158,10 @@ class FastHttpClient:
             except urllib.error.HTTPError as err:  # 3xx (no redirect handler) and 4xx/5xx
                 status, ctype = err.code, err.headers.get("Content-Type", "")
                 location = err.headers.get("Location", "") if 300 <= err.code < 400 else ""
-                body = err.read(MAX_BODY_BYTES + 1)
+                try:
+                    body = err.read(MAX_BODY_BYTES + 1)
+                finally:
+                    err.close()
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 raise FastPathFallback(f"request failed: {exc.__class__.__name__}") from exc
             if len(body) > MAX_BODY_BYTES:
@@ -243,10 +251,12 @@ def _element_text(el: Any) -> str:
 
 
 def _read_table(el: Any, secrets: list[str] | tuple[str, ...] = ()) -> list[dict[str, str]]:
-    headers = [_element_text(h) for h in el.cssselect("thead th")]
+    from web_pilot.sanitize import scrub_secrets
+
+    headers = [scrub_secrets(_element_text(h), secrets) for h in el.cssselect("thead th")]
     rows: list[dict[str, str]] = []
     for tr in el.cssselect("tbody tr"):
-        cells = [_element_text(td) for td in tr.cssselect("td")]
+        cells = [scrub_secrets(_element_text(td), secrets) for td in tr.cssselect("td")]
         if headers and len(headers) == len(cells):
             rows.append(dict(zip(headers, cells, strict=False)))
         else:
@@ -335,7 +345,11 @@ def run_fast(
             if not step.url:
                 raise FastPathFallback("goto step without url")
             url, _ = _resolve_value(step.url, inputs=inputs, step_outputs=outputs, creds=creds)
-            response = client.get(url)
+            try:
+                response = client.get(url)
+            except FastPathBlocked as exc:
+                exc.step_id = step.id
+                raise
             root = _parse(response)
             _check_page(flow, response, root)
             _check_expect(step, response, root)
@@ -349,7 +363,7 @@ def run_fast(
             if step.action == "read_text":
                 out = scrub_secrets(_element_text(el), secrets)
             else:
-                out = _read_table(el)
+                out = _read_table(el, secrets)
             _check_expect(step, response, root)
         else:
             raise FastPathFallback(f"action {step.action} is not available on the HTTP path")

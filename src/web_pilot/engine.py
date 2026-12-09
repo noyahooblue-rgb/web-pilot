@@ -149,7 +149,7 @@ class RunResult:
     failed_step_id: str | None = None
     error: str = ""
     model_calls: int = 0
-    fast_path: str = "off"  # off | http | fallback
+    fast_path: str = "off"  # off | http | fallback | blocked
     fast_path_fallback_reason: str = ""
 
 
@@ -373,7 +373,10 @@ _TABLE_JS = """(table) => ({
 
 
 def _scrub_rows(rows: list[dict[str, str]], secrets: list[str]) -> list[dict[str, str]]:
-    return rows
+    """Table cells (and headers) with known secrets masked, like every other read output."""
+    return [
+        {scrub_secrets(k, secrets): scrub_secrets(v, secrets) for k, v in r.items()} for r in rows
+    ]
 
 
 def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
@@ -495,8 +498,19 @@ def run(
             fast_evidence, fast_outputs = run_fast(
                 flow, steps_to_run, run_inputs, step_outputs, creds, secrets, cookies
             )
-        except (FastPathFallback, FastPathBlocked) as exc:
-            fast_state, fast_reason = "fallback", str(exc)
+        except FastPathBlocked as blocked:
+            # Final: the request must not be made at all, so the browser does not get to try it.
+            return RunResult(
+                status="blocked",
+                reason=ReasonCode(blocked.reason),
+                failed_step_id=blocked.step_id or None,
+                error=sanitize_error(str(blocked), secrets),
+                model_calls=0,
+                fast_path="blocked",
+                fast_path_fallback_reason="",
+            )
+        except FastPathFallback as exc:
+            fast_state, fast_reason = "fallback", sanitize_error(str(exc), secrets)
         else:
             return RunResult(
                 status="passed",
@@ -759,6 +773,19 @@ def _execute_step(
                 return _finish(
                     "blocked", ReasonCode.SITE_BLOCKED, f"site not in allowlist: {target_url}"
                 )
+            if flow.level == "readonly":
+                # Same rule as the fast path: a GET to a path or query that names a danger word
+                # (e.g. /delete?id=1) is not a read and is never sent.
+                parts = urllib.parse.urlsplit(target_url)
+                hit = matches_danger_keyword(
+                    urllib.parse.unquote(f"{parts.path}?{parts.query}"), flow.danger_keywords
+                )
+                if hit is not None:
+                    return _finish(
+                        "blocked",
+                        ReasonCode.DANGER_BLOCKED,
+                        f"readonly flow blocked a url containing the danger word '{hit}'",
+                    )
             page.goto(target_url, wait_until="domcontentloaded", timeout=step_timeout)
             if not _is_site_allowed(page.url, flow.sites):
                 return _finish(
@@ -1030,7 +1057,7 @@ def _execute_step(
                     return _finish("failed", ReasonCode.PAGE_CHANGED, "read_table target not found")
                 if idx > 0:
                     degraded, degraded_idx = True, idx
-                all_rows.extend(_read_table_rows(page, loc))
+                all_rows.extend(_scrub_rows(_read_table_rows(page, loc), secrets))
                 if page_idx + 1 >= step.max_pages or not step.next_target:
                     break
                 next_loc, _ = _resolve_locator(page, step.next_target)
