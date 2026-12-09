@@ -487,6 +487,32 @@ def _danger_candidate_reason(
     return None
 
 
+#: What a heal may insert before the failed step: things that dismiss an obstacle, nothing that
+#: enters data or goes somewhere. Everything else is refused, not "checked for danger words".
+_INSERT_ACTIONS = frozenset({"click", "wait_for", "press"})
+_INSERT_FIELDS = frozenset(
+    {"id", "intent", "action", "element_id", "target", "value", "timeout_ms"}
+)
+_INSERT_PRESS_KEYS = frozenset({"Escape"})
+
+
+def _check_inserted_step_shape(step: dict[str, Any], level: str) -> str | None:
+    """Reason the inserted pre-step is not acceptable, or None."""
+    action = step.get("action")
+    if action not in _INSERT_ACTIONS:
+        return f"inserted pre-step action '{action}' is not allowed (click, wait_for, press Escape)"
+    extra = sorted(set(step) - _INSERT_FIELDS)
+    if extra:
+        return f"inserted pre-step has fields that are not allowed: {', '.join(extra)}"
+    if action == "press" and step.get("value") not in _INSERT_PRESS_KEYS:
+        return "inserted press may only send Escape"
+    if action != "press" and "value" in step:
+        return "inserted pre-step may not carry a value"
+    if level == "write" and action in {"click", "wait_for"} and "element_id" not in step:
+        return "in a write flow an inserted pre-step must point at an element of the page snapshot"
+    return None
+
+
 def _apply_patch_to_raw(
     raw_flow: dict[str, Any],
     flow: FlowDefinition,
@@ -561,6 +587,9 @@ def _apply_patch_to_raw(
             if not isinstance(item, dict):
                 return None, ReasonCode.INVALID_FLOW, "inserted step must be an object"
             step_copy = dict(item)
+            invalid = _check_inserted_step_shape(step_copy, flow.level)
+            if invalid is not None:
+                return None, ReasonCode.INVALID_FLOW, invalid
             if "element_id" in step_copy:
                 raw_ieid = step_copy.pop("element_id")
                 if isinstance(raw_ieid, bool) or not isinstance(raw_ieid, int):

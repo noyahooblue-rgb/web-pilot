@@ -67,7 +67,8 @@ def _origin_of(url: str) -> str:
 
 def _norm_path(path: str) -> str:
     """Decoded, dot-segment-free path; '' becomes '/'."""
-    cleaned = posixpath.normpath(unquote(path or "/"))
+    path = (path or "/").replace("\\", "/")  # a backslash is a slash to browsers and servers
+    cleaned = posixpath.normpath(unquote(path))
     if path.endswith("/") and cleaned != "/":
         cleaned += "/"
     return cleaned if cleaned.startswith("/") else "/" + cleaned
@@ -252,12 +253,21 @@ def arm_login(
     policy = policy_for(context)
     if policy is None:
         return None
+    # getAttribute, not el.form.action: a field named "action" inside the form would shadow the
+    # property with the field element itself (DOM clobbering).
     info = password_box.evaluate(
         "el => ({type: (el.getAttribute('type') || '').toLowerCase(),"
-        " action: el.form ? el.form.action : ''})"
+        " hasForm: !!el.form,"
+        " action: el.form ? new URL(el.form.getAttribute('action') || location.href,"
+        " location.href).href : ''})"
     )
     if not isinstance(info, dict) or info.get("type") != "password":
         return "credentials may only arm a login from a password box"
+    if not info.get("hasForm"):
+        if login_path:
+            # a script login: the flow declared where it posts, nothing else is opened
+            return policy.arm(_origin_of(page.url), login_path, danger_keywords)
+        return "the password box is not inside a form: declare login_path for a script login"
     action = str(info.get("action") or page.url)
     if _origin_of(action) != _origin_of(page.url):
         return "login form posts to another origin than the page"
