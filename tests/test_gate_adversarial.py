@@ -162,8 +162,10 @@ def test_gate_cli_runs_without_playwright(tmp_path: Path) -> None:
 
 
 def test_public_names_still_resolve_lazily() -> None:
-    import web_pilot
+    import importlib
+    from typing import Any
 
+    web_pilot: Any = importlib.import_module("web_pilot")
     for name in web_pilot.__all__:
         assert getattr(web_pilot, name) is not None, name
     assert callable(web_pilot.run)
