@@ -151,7 +151,7 @@ def test_concurrent_atomic_writes_never_share_a_temporary_file(
 SECRET = "Canary-Frame-Mask-5520"
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture()
 def page() -> Iterator[Page]:
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)

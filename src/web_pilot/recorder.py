@@ -264,6 +264,21 @@ def _find_live_locator(page: Page, el: InteractiveElement) -> Any:
     return None
 
 
+def _in_same_form(target: Any, password_box: Any) -> bool:
+    """True when `target` belongs to the same <form> as the armed password box."""
+    try:
+        handle = password_box.element_handle(timeout=1000)
+        return bool(
+            target.evaluate(
+                "(el, box) => !!(box && box.form) && (el.form === box.form"
+                " || box.form.contains(el))",
+                handle,
+            )
+        )
+    except Exception:
+        return False  # fail closed: no window
+
+
 def record_flow(
     task_description: str,
     *,
@@ -330,6 +345,7 @@ def record_flow(
             # the only exception is the credential form's own login POST (see net_guard).
             in_login = [False]
             login_armed = False
+            armed_box: Any = None
             if level == "readonly":
                 install_readonly_guard(context, in_login)
             page = context.new_page()
@@ -496,17 +512,23 @@ def record_flow(
                                 model_calls=model_calls,
                                 error="human rejected write confirmation",
                             )
-                    if login_armed:
+                    # The login window opens only for a click inside the armed credential form
+                    # (its submit button); any other click leaves the login armed but closed.
+                    opening = (
+                        login_armed and armed_box is not None and _in_same_form(loc, armed_box)
+                    )
+                    if opening:
                         in_login[0] = True
                         open_login_window(context)
                     try:
                         loc.click(timeout=5000)
                         page.wait_for_load_state("domcontentloaded", timeout=5000)
                     finally:
-                        if login_armed:
+                        if opening:
                             in_login[0] = False
                             close_policy(context)
                             login_armed = False
+                            armed_box = None
                     # M7: re-verify page.url immediately after click
                     if not _is_site_allowed(page.url, sites_tuple):
                         return RecordResult(
@@ -572,6 +594,7 @@ def record_flow(
                         # Only a password box of a form with its own target arms the login POST.
                         if arm_login(context, page, loc, danger_keywords) is None:
                             login_armed = True
+                            armed_box = loc
                     if not _is_site_allowed(page.url, sites_tuple):
                         return RecordResult(
                             status="blocked",
