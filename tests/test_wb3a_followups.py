@@ -96,7 +96,7 @@ _EXTRA_FORMS = """
 (() => {
   const add = (html) => document.body.insertAdjacentHTML('beforeend', html);
   add('<form method=post action="/api/ajax-write" style="display:none"><input name=a></form>');
-  add('<form method=post action="/api/execute"><input name=a></form>');
+  add('<form method=post action="/api/delete-items"><input name=a></form>');
   add('<form method=post action="http://other.invalid/steal"><input name=a></form>');
 })()
 """
@@ -121,7 +121,7 @@ def test_human_window_only_covers_visible_forms_without_danger_words(
             page.evaluate(_EXTRA_FORMS)
             open_human_window(context, page, KW)
             _post(page, "/api/ajax-write")  # form exists but is not visible
-            _post(page, "/api/execute")  # visible form, but 'execute' is a danger word
+            _post(page, "/api/delete-items")  # visible form, but 'delete' is a danger word
             _post(page, "/login-2fa")  # the real second-factor form
         finally:
             browser.close()
