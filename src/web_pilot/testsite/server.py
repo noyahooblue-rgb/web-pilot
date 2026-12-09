@@ -267,6 +267,21 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/login-extra":
+                # A login form plus a button OUTSIDE it whose script posts to the same path (WB-R1b).
+                self._send_html(
+                    "<!doctype html><html lang='zh-CN'><body>"
+                    "<h1>虚构登录页（带额外按钮）</h1>"
+                    "<form method='post' action='/login'>"
+                    "<label for='u'>账号</label><input id='u' name='username' type='text' />"
+                    "<label for='p'>口令</label><input id='p' name='password' type='password' />"
+                    "<button type='submit'>登录</button></form>"
+                    "<button type='button' id='side' onclick=\"fetch('/login?via=script',"
+                    "{method:'POST',body:'x=1'})\">查看公告</button>"
+                    "</body></html>"
+                )
+                return
+
             if path == "/redirect":
                 # 302 to any target, used to prove that redirects are checked hop by hop (WB5).
                 self.send_response(302)

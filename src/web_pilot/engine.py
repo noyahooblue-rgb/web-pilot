@@ -137,6 +137,7 @@ class StepEvidence:
     error: str = ""
     output: Any = None
     text_digest: str = ""
+    screenshot_before_step: str = ""
 
 
 @dataclass
