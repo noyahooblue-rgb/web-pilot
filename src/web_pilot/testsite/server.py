@@ -49,6 +49,7 @@ class MutationConfig:
     table_reorder: bool = False
     modal_overlay: bool = False
     feature_removed: bool = False
+    link_label_tweak: bool = False
 
 
 @dataclass
@@ -189,13 +190,14 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                     if page < 3
                     else ""
                 )
+                form_link_text = "前往表单页 »" if state.mutations.link_label_tweak else "前往表单页"
                 self._send_html(
                     "<!doctype html><html lang='zh-CN'><body>"
                     f"<h1>虚构清单列表（第 {page} 页）</h1>"
                     f"<p>当前登录状态：{'已登录' if self._is_authed() else '未登录'}</p>"
                     f"<table id='items-table' data-testid='items-table'><thead>{headers}</thead>"
                     f"<tbody>{body_rows}</tbody></table>"
-                    f"<nav>{next_link} <a href='/form'>前往表单页</a></nav>"
+                    f"<nav>{next_link} <a href='/form'>{form_link_text}</a></nav>"
                     f"{_overlay_html(state)}</body></html>"
                 )
                 return
@@ -400,6 +402,7 @@ def _make_handler(state: _SiteState) -> type[BaseHTTPRequestHandler]:
                         "table_reorder",
                         "modal_overlay",
                         "feature_removed",
+                        "link_label_tweak",
                     ):
                         if key in data:
                             setattr(state.mutations, key, bool(data[key]))

@@ -141,6 +141,8 @@ class HealProposal:
     created_at: str
     proposal_path: str | None = None
     reject_reason: str = ""
+    source: str = "model"
+    score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -698,6 +700,9 @@ def heal_flow(
     max_model_calls: int = 4,
     now_fn: Callable[[], datetime] | None = None,
     pool: Any = None,
+    heuristic: bool = True,
+    heuristic_min_score: float = 0.85,
+    heuristic_min_margin: float = 0.10,
 ) -> HealResult:
     """Trigger AI self-healing for a failed flow and emit a pending HealProposal (W-07).
 
