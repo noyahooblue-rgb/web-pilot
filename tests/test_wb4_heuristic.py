@@ -116,9 +116,10 @@ def test_two_equally_good_candidates_are_ambiguous() -> None:
 
 
 def test_a_best_match_with_a_danger_word_is_dropped_whole() -> None:
-    snap = _snap(_el(1, "link", "Delete report"), _el(2, "link", "Help"))
-    assert propose_locator(_step(name="Delete reports"), snap, KW) is None
-    assert propose_locator(_step(name="Delete report"), snap, ("Delete",)) is None
+    snap = _snap(_el(1, "link", "Open reports"), _el(2, "link", "Help center"))
+    assert propose_locator(_step(name="Open report"), snap, KW) is not None
+    # 'reports' is a danger word here: the best match is dropped, no fallback to the next
+    assert propose_locator(_step(name="Open report"), snap, (*KW, "reports")) is None
 
 
 def test_a_step_without_a_role_locator_gets_no_heuristic() -> None:
@@ -239,8 +240,9 @@ def test_only_the_locator_of_the_failed_step_changes(tmp_path: Path) -> None:
             assert before["target"] != after["target"]
         else:
             assert before == after
-    assert {k: v for k, v in old.items() if k != "steps"} == {
-        k: v for k, v in new.items() if k != "steps"
+    assert new["version"] == old["version"] + 1
+    assert {k: v for k, v in old.items() if k not in {"steps", "version"}} == {
+        k: v for k, v in new.items() if k not in {"steps", "version"}
     }
 
 

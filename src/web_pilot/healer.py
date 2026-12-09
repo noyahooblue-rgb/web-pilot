@@ -35,6 +35,7 @@ from web_pilot.flow import (
     matches_danger_keyword,
     validate_flow_data,
 )
+from web_pilot.heuristic import check_thresholds, propose_locator
 from web_pilot.llm import (
     ModelAuditEntry,
     ModelCallError,
@@ -165,6 +166,8 @@ class HealProposal:
             "proposed_yaml": self.proposed_yaml,
             "created_at": self.created_at,
             "reject_reason": self.reject_reason,
+            "source": self.source,
+            "score": self.score,
         }
 
     @classmethod
@@ -194,6 +197,8 @@ class HealProposal:
             created_at=str(data.get("created_at", "")),
             proposal_path=proposal_path,
             reject_reason=str(data.get("reject_reason", "")),
+            source=str(data.get("source", "model")),
+            score=float(data["score"]) if data.get("score") is not None else None,
         )
 
 
@@ -715,6 +720,7 @@ def heal_flow(
         )
     if max_heal_attempts < 1 or max_model_calls < 1:
         raise ValueError("max_heal_attempts and max_model_calls must be >= 1")
+    check_thresholds(heuristic_min_score, heuristic_min_margin)
 
     fp = Path(flow_path)
     original_sha = _sha256_file(fp)
@@ -812,11 +818,170 @@ def heal_flow(
             message=f"page URL outside sites allowlist during heal: {snap.url}",
         )
 
+    def _verify_and_propose(
+        patch_args: dict[str, Any],
+        *,
+        attempt: int,
+        model_calls: int,
+        audits: list[ModelAuditEntry],
+        source: str,
+        score: float | None,
+    ) -> tuple[HealResult | None, str]:
+        """Apply a patch, verify it without any write, and write the pending proposal.
+
+        Shared by the model path and the heuristic path, so both go through the same field
+        whitelist, danger checks, verification run and pending file. Returns (result, "") when
+        the heal is over (proposal or block) and (None, reason) when this patch did not hold up.
+        """
+        patched_raw, patch_rc, patch_err = _apply_patch_to_raw(
+            raw_loaded, flow, failed_step_id, patch_args, snap
+        )
+        if patched_raw is None:
+            if patch_rc == ReasonCode.DANGER_BLOCKED:
+                return (
+                    HealResult(
+                        status="blocked",
+                        reason=ReasonCode.DANGER_BLOCKED,
+                        message=sanitize_error(patch_err, secrets),
+                        proposal=None,
+                        model_calls=model_calls,
+                        attempts=attempt,
+                        audits=audits,
+                    ),
+                    "",
+                )
+            return None, patch_err
+
+        try:
+            patched_flow = validate_flow_data(patched_raw)
+        except FlowValidationError as exc:
+            return None, f"patched flow failed validation: {exc}"
+
+        # Auto-verify without ever executing a write step
+        verify_dir = wd / f"verify_attempt_{attempt}"
+        if patched_flow.level == "readonly":
+            v_res = run(
+                patched_flow,
+                run_inputs,
+                creds,
+                verify_dir,
+                headless=headless,
+                timeout_ms=timeout_ms,
+                context_setup_hook=_install_no_write_route_guard,
+                evidence_screenshots="all",
+                pool=pool,
+            )
+            verified = v_res.status == "passed"
+            v_note = (
+                "readonly full replay verification passed (0 model calls)"
+                if verified
+                else f"readonly verification failed at {v_res.failed_step_id}: {v_res.error}"
+            )
+            after_img: str | None = None
+            if v_res.steps:
+                last_s = v_res.steps[-1]
+                if last_s.screenshot_after:
+                    after_src = verify_dir / "evidence" / last_s.screenshot_after
+                    if after_src.exists():
+                        after_dst = wd / "evidence" / f"heal_{failed_step_id}_after.png"
+                        after_dst.write_bytes(after_src.read_bytes())
+                        after_img = after_dst.name
+        else:
+            verified, v_note, after_img = _verify_write_flow_safe(
+                patched_flow=patched_flow,
+                inputs=run_inputs,
+                creds=creds,
+                workdir=wd,
+                headless=headless,
+                timeout_ms=timeout_ms,
+                secrets=secrets,
+                healed_step_id=failed_step_id,
+                pool=pool,
+            )
+
+        if not verified:
+            return None, v_note
+
+        flow_diff = diff_flows(flow, patched_flow)
+        proposed_yaml = yaml.safe_dump(patched_raw, allow_unicode=True, sort_keys=False)
+        proposal_id = f"heal-{uuid.uuid4().hex[:10]}"
+        created_dt = now_fn() if now_fn is not None else datetime.now(UTC)
+        proposal_file = pdir / f"{proposal_id}.json"
+        proposal = HealProposal(
+            proposal_id=proposal_id,
+            status="pending",
+            flow_name=flow.name,
+            original_version=flow.version,
+            proposed_version=patched_flow.version,
+            original_sha256=original_sha,
+            failed_step_id=failed_step_id,
+            failure_reason=failed_run.reason.value,
+            rationale=sanitize_error(str(patch_args.get("rationale", "")), secrets),
+            diff_added=[c.step_id for c in flow_diff.added],
+            diff_removed=[c.step_id for c in flow_diff.removed],
+            diff_modified=[c.step_id for c in flow_diff.modified],
+            screenshot_before=before_img,
+            screenshot_after=after_img,
+            verification_status="passed",
+            verification_note=sanitize_error(v_note, secrets),
+            proposed_yaml=proposed_yaml,
+            created_at=created_dt.isoformat(),
+            proposal_path=str(proposal_file),
+            source=source,
+            score=score,
+        )
+        proposal_file.write_text(
+            json.dumps(proposal.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return (
+            HealResult(
+                status="proposal_ready",
+                reason=ReasonCode.OK,
+                message=f"heal proposal '{proposal_id}' ready for human adoption",
+                proposal=proposal,
+                model_calls=model_calls,
+                attempts=attempt,
+                audits=audits,
+            ),
+            "",
+        )
+
     client = OpenAICompatClient(model_config)
     audits: list[ModelAuditEntry] = []
     model_calls = 0
     step_ctx = _build_step_context(flow, failed_step_id)
     last_err = ""
+
+    if heuristic and flow.level == "readonly":
+        failed_step = next((st for st in flow.steps if st.id == failed_step_id), None)
+        if failed_step is not None and failed_step.confirm != "human":
+            match = propose_locator(
+                failed_step,
+                snap,
+                flow.danger_keywords,
+                min_score=heuristic_min_score,
+                min_margin=heuristic_min_margin,
+            )
+            if match is not None:
+                # A patch that carries a locator and nothing else, through the shared path.
+                found, err = _verify_and_propose(
+                    {
+                        "target": _candidates_to_dicts(match.element.candidates),
+                        "rationale": (
+                            f"heuristic: same role '{match.element.role}', "
+                            f"name now '{match.element.name}' (score {match.score:.2f})"
+                        ),
+                    },
+                    attempt=1,
+                    model_calls=0,
+                    audits=[],
+                    source="heuristic",
+                    score=match.score,
+                )
+                if found is not None:
+                    return found
+                last_err = f"heuristic proposal did not verify: {err}"
 
     for attempt in range(1, max_heal_attempts + 1):
         if model_calls >= max_model_calls:
@@ -893,114 +1058,17 @@ def heal_flow(
             last_err = f"unexpected tool call: {tc.name}"
             continue
 
-        patched_raw, patch_rc, patch_err = _apply_patch_to_raw(
-            raw_loaded, flow, failed_step_id, tc.arguments, snap
-        )
-        if patched_raw is None:
-            if patch_rc == ReasonCode.DANGER_BLOCKED:
-                return HealResult(
-                    status="blocked",
-                    reason=ReasonCode.DANGER_BLOCKED,
-                    message=sanitize_error(patch_err, secrets),
-                    proposal=None,
-                    model_calls=model_calls,
-                    attempts=attempt,
-                    audits=audits,
-                )
-            last_err = patch_err
-            continue
-
-        try:
-            patched_flow = validate_flow_data(patched_raw)
-        except FlowValidationError as exc:
-            last_err = f"patched flow failed validation: {exc}"
-            continue
-
-        # Auto-verify without ever executing a write step
-        verify_dir = wd / f"verify_attempt_{attempt}"
-        if patched_flow.level == "readonly":
-            v_res = run(
-                patched_flow,
-                run_inputs,
-                creds,
-                verify_dir,
-                headless=headless,
-                timeout_ms=timeout_ms,
-                context_setup_hook=_install_no_write_route_guard,
-                evidence_screenshots="all",
-                pool=pool,
-            )
-            verified = v_res.status == "passed"
-            v_note = (
-                "readonly full replay verification passed (0 model calls)"
-                if verified
-                else f"readonly verification failed at {v_res.failed_step_id}: {v_res.error}"
-            )
-            after_img: str | None = None
-            if v_res.steps:
-                last_s = v_res.steps[-1]
-                if last_s.screenshot_after:
-                    after_src = verify_dir / "evidence" / last_s.screenshot_after
-                    if after_src.exists():
-                        after_dst = wd / "evidence" / f"heal_{failed_step_id}_after.png"
-                        after_dst.write_bytes(after_src.read_bytes())
-                        after_img = after_dst.name
-        else:
-            verified, v_note, after_img = _verify_write_flow_safe(
-                patched_flow=patched_flow,
-                inputs=run_inputs,
-                creds=creds,
-                workdir=wd,
-                headless=headless,
-                timeout_ms=timeout_ms,
-                secrets=secrets,
-                healed_step_id=failed_step_id,
-                pool=pool,
-            )
-
-        if not verified:
-            last_err = v_note
-            continue
-
-        flow_diff = diff_flows(flow, patched_flow)
-        proposed_yaml = yaml.safe_dump(patched_raw, allow_unicode=True, sort_keys=False)
-        proposal_id = f"heal-{uuid.uuid4().hex[:10]}"
-        created_dt = now_fn() if now_fn is not None else datetime.now(UTC)
-        proposal_file = pdir / f"{proposal_id}.json"
-        proposal = HealProposal(
-            proposal_id=proposal_id,
-            status="pending",
-            flow_name=flow.name,
-            original_version=flow.version,
-            proposed_version=patched_flow.version,
-            original_sha256=original_sha,
-            failed_step_id=failed_step_id,
-            failure_reason=failed_run.reason.value,
-            rationale=sanitize_error(str(tc.arguments.get("rationale", "")), secrets),
-            diff_added=[c.step_id for c in flow_diff.added],
-            diff_removed=[c.step_id for c in flow_diff.removed],
-            diff_modified=[c.step_id for c in flow_diff.modified],
-            screenshot_before=before_img,
-            screenshot_after=after_img,
-            verification_status="passed",
-            verification_note=sanitize_error(v_note, secrets),
-            proposed_yaml=proposed_yaml,
-            created_at=created_dt.isoformat(),
-            proposal_path=str(proposal_file),
-        )
-        proposal_file.write_text(
-            json.dumps(proposal.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return HealResult(
-            status="proposal_ready",
-            reason=ReasonCode.OK,
-            message=f"heal proposal '{proposal_id}' ready for human adoption",
-            proposal=proposal,
+        result, err = _verify_and_propose(
+            tc.arguments,
+            attempt=attempt,
             model_calls=model_calls,
-            attempts=attempt,
             audits=audits,
+            source="model",
+            score=None,
         )
+        if result is not None:
+            return result
+        last_err = err
 
     return HealResult(
         status="failed",
