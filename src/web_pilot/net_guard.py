@@ -282,13 +282,15 @@ def open_login_window(context: BrowserContext) -> None:
         policy.open_window()
 
 
+# getAttribute, not f.method / f.action: a field named "method" or "action" inside the form would
+# shadow those properties with the field element itself (DOM clobbering).
 _VISIBLE_POST_FORMS_JS = """() => Array.from(document.forms)
-  .filter(f => (f.method || 'get').toLowerCase() === 'post')
+  .filter(f => (f.getAttribute('method') || 'get').toLowerCase() === 'post')
   .filter(f => {
     const r = f.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(f).visibility !== 'hidden';
   })
-  .map(f => f.action)"""
+  .map(f => new URL(f.getAttribute('action') || location.href, location.href).href)"""
 
 
 def open_human_window(

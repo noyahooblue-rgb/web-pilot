@@ -20,7 +20,7 @@ import pytest
 
 from web_pilot import engine
 from web_pilot.credentials import EncryptedStorageStateVault
-from web_pilot.engine import run
+from web_pilot.engine import ReasonCode, run
 from web_pilot.fastpath import (
     MAX_BODY_BYTES,
     MAX_REDIRECTS,
@@ -404,19 +404,17 @@ def test_a_script_built_page_gives_the_browser_answer_after_fallback(
     assert res.status == "passed" and res.outputs["title"] == "脚本渲染标题"
 
 
-def test_a_redirect_out_of_the_allowlist_never_reaches_the_proxy_and_ends_like_the_browser(
+def test_a_redirect_out_of_the_allowlist_never_reaches_the_proxy_and_is_blocked(
     site: FictionalTestSite, tmp_path: Path, proxy: type[_Proxy]
 ) -> None:
     steps = [_goto("/redirect?to=http://outside.invalid/x"), _read("title", "h1")]
     inputs = {"base_url": site.base_url}
     res = run(_flow(steps), inputs, None, tmp_path / "r")
-    plain = run(_flow(steps, fast=None), inputs, None, tmp_path / "b")
-    assert res.fast_path == "fallback" and "allowlist" in res.fast_path_fallback_reason
-    assert res.status != "passed"
-    assert (res.status, res.reason) == (plain.status, plain.reason)
-    # (the browser the flow falls back to is a different path and does its own checks)
-    fast_only = [u for u, _ in proxy.seen if u.startswith(f"{site.base_url}/redirect")]
-    assert fast_only  # the first hop did go through the proxy
+    # ruling #341: a fast-path block is final, there is no browser retry. (What a browser run
+    # ends with here depends on the platform's name resolution, so it is not compared.)
+    assert res.fast_path == "blocked" and "allowlist" in res.error
+    assert (res.status, res.reason) == ("blocked", ReasonCode.SITE_BLOCKED)
+    assert [u for u, _ in proxy.seen] == [f"{site.base_url}/redirect?to=http://outside.invalid/x"]
 
 
 def test_the_bench_knows_the_three_tiers() -> None:
