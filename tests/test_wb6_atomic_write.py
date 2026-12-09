@@ -49,6 +49,14 @@ def test_a_replace_that_keeps_failing_gives_a_clear_error_within_a_second(
         raise PermissionError(13, "Access is denied")
 
     monkeypatch.setattr(os, "replace", refused)
+    waits: list[float] = []
+    real_sleep = time.sleep
+
+    def recorded_sleep(seconds: float) -> None:
+        waits.append(seconds)
+        real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", recorded_sleep)
     target = tmp_path / "vault.enc"
     target.write_bytes(b"old")
     t0 = time.monotonic()
@@ -57,10 +65,8 @@ def test_a_replace_that_keeps_failing_gives_a_clear_error_within_a_second(
     assert type(info.value).__name__ == "AtomicWriteError"
     assert time.monotonic() - t0 < 1.0
     assert len(calls) == 5
-    gaps = [b - a for a, b in zip(calls, calls[1:], strict=False)]
-    assert all(later > earlier for earlier, later in zip(gaps, gaps[1:], strict=False)), (
-        gaps
-    )  # exponential
+    # exponential backoff, judged on the waits asked for: the Windows timer has ~16 ms steps
+    assert waits == [0.02, 0.04, 0.08, 0.16]
     assert isinstance(info.value.__cause__, PermissionError)
     assert target.read_bytes() == b"old"  # the old file is intact
     assert sorted(p.name for p in tmp_path.iterdir()) == ["vault.enc"]  # no temporary left
