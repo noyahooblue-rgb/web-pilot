@@ -242,7 +242,7 @@ def _element_text(el: Any) -> str:
     return _collapse(el.text_content())
 
 
-def _read_table(el: Any) -> list[dict[str, str]]:
+def _read_table(el: Any, secrets: list[str] | tuple[str, ...] = ()) -> list[dict[str, str]]:
     headers = [_element_text(h) for h in el.cssselect("thead th")]
     rows: list[dict[str, str]] = []
     for tr in el.cssselect("tbody tr"):

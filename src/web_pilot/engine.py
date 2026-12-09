@@ -372,6 +372,10 @@ _TABLE_JS = """(table) => ({
 })"""
 
 
+def _scrub_rows(rows: list[dict[str, str]], secrets: list[str]) -> list[dict[str, str]]:
+    return rows
+
+
 def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
     """Read a table with a single round trip."""
     data = table_loc.evaluate(_TABLE_JS)
