@@ -10,12 +10,14 @@ voids the recording, because signing in belongs before it (:func:`sign_in`).
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import Browser, BrowserContext, Page, Request, sync_playwright
 
@@ -24,8 +26,11 @@ from web_pilot.demonstrate_js import WATCH_JS
 from web_pilot.engine import RunResult, _launch_chromium, run
 from web_pilot.flow import validate_flow_data
 from web_pilot.net_guard import SAFE_METHODS, record_target
+from web_pilot.query_post import ShapeError, shape_of
 
 MAX_PAGES = 100
+#: Parameters of an address that let whoever has them in.
+_TICKET_RE = re.compile(r"ticket|token|session|secret|passw|^sid$|^sign(ature)?$", re.IGNORECASE)
 
 #: Things a replay cannot do yet; the recording stops at once instead of failing later.
 UNSUPPORTED = {
@@ -47,8 +52,12 @@ class Demonstration:
     headers: list[str]
     #: The rows that were on the screen when the person pointed at the table.
     seen: list[dict[str, str]]
-    #: Requests other than reads that the pages sent; a readonly replay blocks them.
+    #: Requests other than reads that the pages sent, as a person reads them; a readonly replay
+    #: blocks them.
     writes: list[str] = field(default_factory=list)
+    #: Those of ``writes`` that can be confirmed, with the entry for the flow. The others are not
+    #: POST, name a changing operation or have a body that cannot be described exactly.
+    queries: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -93,6 +102,30 @@ def _open(browser: Browser, session: _Session, state: dict[str, Any] | None) -> 
     return context
 
 
+def _go(page: Page, url: str) -> None:
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+    except Exception:
+        # Not the original text: it has the whole address, sign-in tickets included.
+        raise DemonstrationError(f"打不开 {record_target(url)}，请检查网址和网络") from None
+
+
+def _describe_write(request: Request, inputs: dict[str, str]) -> tuple[str, dict[str, Any] | None]:
+    plain = f"{request.method.upper()} {record_target(request.url)}"
+    if request.method.upper() != "POST":
+        return plain, None
+    try:
+        entry = shape_of(
+            request.url,
+            request.headers.get("content-type", ""),
+            request.post_data_buffer or b"",
+            inputs,
+        )
+    except ShapeError:
+        return plain, None
+    return entry.text(), None if entry.changing() else entry.as_data()
+
+
 def _wait(page: Page, session: _Session, timeout_s: float) -> None:
     deadline = time.monotonic() + timeout_s
     while session.mode != "done":
@@ -121,7 +154,7 @@ def sign_in(
         try:
             context = _open(browser, session, vault.load())
             page = context.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            _go(page, url)
             if on_page is not None:
                 on_page(page)
             _wait(page, session, timeout_s)
@@ -145,6 +178,12 @@ def demonstrate(
     ``inputs`` are the values of this one run that change with every order, such as the version;
     wherever the person uses one of them, the flow refers to the input instead.
     """
+    parts = urlsplit(url)
+    if any(_TICKET_RE.search(k) for k, _ in parse_qsl(parts.query, keep_blank_values=True)) or (
+        "jsessionid" in parts.path.lower()
+    ):
+        raise DemonstrationError("起始网址里带着登录票据。请先登录，再换成不带票据的网址")
+    queries: dict[str, dict[str, Any]] = {}
     session = _Session("walk")
     hosts: dict[str, None] = {}
     writes: dict[str, None] = {}
@@ -154,7 +193,10 @@ def demonstrate(
         if parts.scheme in ("http", "https") and parts.hostname:
             hosts[parts.hostname] = None
             if request.method.upper() not in SAFE_METHODS:
-                writes[f"{request.method.upper()} {record_target(request.url)}"] = None
+                text, entry = _describe_write(request, inputs)
+                writes[text] = None
+                if entry is not None:
+                    queries[text] = entry
 
     def popped_up(_page: Page) -> None:
         session.handle({"kind": "popup"})
@@ -166,7 +208,7 @@ def demonstrate(
             page = context.new_page()
             context.on("request", requested)
             context.on("page", popped_up)
-            page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            _go(page, url)
             if on_page is not None:
                 on_page(page)
             _wait(page, session, timeout_s)
@@ -186,6 +228,7 @@ def demonstrate(
         headers=[str(h) for h in session.table["headers"]],
         seen=[dict(r) for r in session.table["rows"]],
         writes=list(writes),
+        queries=queries,
     )
 
 
@@ -251,7 +294,10 @@ def build_flow(
         "version": 1,
         "level": "readonly",
         "sites": sorted(hosts),
-        "inputs": {key: "随发版单变化" for key in inputs},
+        # Only what the way needs: the next order may lack the others.
+        "inputs": {
+            key: "随发版单变化" for key in inputs if f"{{input.{key}}}" in json.dumps(steps)
+        },
         "outputs": {"rows": "{steps.rows.out}"},
         "steps": steps,
     }
@@ -262,9 +308,9 @@ def allow_queries(demo: Demonstration, confirmed: Iterable[str]) -> Demonstratio
     chosen = [w for w in demo.writes if w in set(confirmed)]
     if not chosen:
         return demo
-    if any(not w.startswith("POST ") for w in chosen):
-        raise DemonstrationError("只有 POST 请求可以确认为查询")
-    flow = demo.flow | {"query_posts": [w.removeprefix("POST ") for w in chosen]}
+    if any(w not in demo.queries for w in chosen):
+        raise DemonstrationError("这个请求不能确认为查询：不是 POST、像是改动，或者内容看不懂")
+    flow = demo.flow | {"query_posts": [demo.queries[w] for w in chosen]}
     try:
         validate_flow_data(flow)
     except ValueError as exc:

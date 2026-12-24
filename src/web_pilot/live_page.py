@@ -11,8 +11,10 @@ from playwright.sync_api import Locator, Page, Request, Response
 #: No request in flight and none started for this long: the page has loaded what it wanted to.
 QUIET_SECONDS = 0.5
 _POLL_MS = 50
-#: Kinds of request that stay open for as long as the page does.
-_ENDLESS = frozenset({"eventsource", "websocket", "media", "ping"})
+#: How long a pager may wait before it asks for the next page.
+PAGER_SECONDS = 1.5
+#: Kinds of request that stay open for as long as the page does, or that say nothing about a list.
+_IGNORED = frozenset({"eventsource", "websocket", "media", "ping", "image", "font"})
 _DATA = frozenset({"xhr", "fetch", "document"})
 
 #: A pager's button at the last page: disabled itself, or by a class on it or on its list item.
@@ -37,16 +39,20 @@ class Traffic:
         self._open: set[Request] = set()
         self._last = time.monotonic()
         self.started = 0
-        self.failed = 0
+        #: Addresses that failed or were blocked and have not answered well since.
+        self.failed: set[str] = set()
         page.on("request", self._begin)
         page.on("requestfinished", self._end)
         page.on("requestfailed", self._lost)
         page.on("response", self._answer)
 
     def _begin(self, request: Request) -> None:
-        if request.resource_type in _ENDLESS:
+        if request.resource_type in _IGNORED:
             return
         self._last = time.monotonic()
+        if request.is_navigation_request() and request.frame == self._page.main_frame:
+            self.failed.clear()  # another document: nothing of the old one will show
+            self._open.clear()
         self._open.add(request)
         if request.resource_type in _DATA:
             self.started += 1
@@ -59,11 +65,15 @@ class Traffic:
         self._end(request)
         # ERR_ABORTED: the page itself gave it up, for a newer query or by moving on.
         if request.resource_type in _DATA and "ERR_ABORTED" not in (request.failure or ""):
-            self.failed += 1
+            self.failed.add(_address(request))
 
     def _answer(self, response: Response) -> None:
-        if response.status >= 400 and response.request.resource_type in _DATA:
-            self.failed += 1
+        if response.request.resource_type not in _DATA:
+            return
+        if response.status >= 400:
+            self.failed.add(_address(response.request))
+        else:
+            self.failed.discard(_address(response.request))
 
     def quiet(self) -> bool:
         return not self._open and time.monotonic() - self._last >= QUIET_SECONDS
@@ -86,13 +96,20 @@ class Traffic:
         """Start a new quiet period."""
         self._last = time.monotonic()
 
-    def begin(self) -> None:
-        """Something is about to be done to the page; what failed before it no longer matters."""
-        self.failed = 0
-        self.touch()
-
     def settle(self, deadline: float) -> None:
+        """Until the page is quiet with everything it asked for, or an IncompleteError."""
         self.wait(deadline, lambda: False)
+        if not self.quiet():
+            raise IncompleteError("the page is still loading")
+        if self.failed:
+            # What shows may be empty or left over from before the last action.
+            raise IncompleteError(
+                f"a request of the page failed or was blocked: {', '.join(sorted(self.failed))}"
+            )
+
+
+def _address(request: Request) -> str:
+    return f"{request.method} {request.url.split('?')[0]}"
 
 
 def at_end(next_button: Locator) -> bool:
@@ -101,11 +118,15 @@ def at_end(next_button: Locator) -> bool:
 
 def settled_rows(traffic: Traffic, read: Callable[[], Rows], timeout_s: float) -> Rows:
     """The rows of the page that is showing, once it has finished loading."""
-    traffic.settle(time.monotonic() + timeout_s)
-    if traffic.failed:
-        # What shows may be empty or left over from before the last action.
-        raise IncompleteError("a request of the page failed or was blocked, the table may be old")
-    return read()
+    deadline = time.monotonic() + timeout_s
+    traffic.settle(deadline)
+    while not (rows := read()):
+        # No row can mean "none", "not yet" or "something went wrong", and nothing tells them apart.
+        if time.monotonic() >= deadline:
+            raise IncompleteError("the table has no rows")
+        traffic.pause()
+        traffic.settle(deadline)
+    return rows
 
 
 def rows_after_click(
@@ -119,13 +140,35 @@ def rows_after_click(
     """The rows of the next page; None when the button did nothing, which is how some pagers end."""
     started = traffic.started
     click()
-    deadline = time.monotonic() + timeout_s
-    traffic.touch()  # some pagers wait a moment before they ask
+    clicked = time.monotonic()
+    deadline = clicked + timeout_s
+    traffic.touch()
     traffic.settle(deadline)
-    while (rows := read()) == before:
-        if traffic.started == started:
+    while (rows := read()) == before or not rows:
+        now = time.monotonic()
+        if rows and traffic.started == started and now - clicked >= min(PAGER_SECONDS, timeout_s):
             return None
-        if time.monotonic() >= deadline:
-            raise IncompleteError(f"page {page_no} did not load, the one before it still shows")
+        if now >= deadline:
+            raise IncompleteError(f"page {page_no} did not load")
         traffic.pause()
+        traffic.settle(deadline)
     return rows
+
+
+#: The number in "共 25 条" or "Total 25" closest around the table; null when there is none or when
+#: several say different things.
+_TOTAL_JS = r"""el => {
+  const says = /共\s*([\d,]+)\s*(?:条|行|项)|\btotal:?\s*([\d,]+)/gi;
+  for (let e = el; e; e = e.parentElement) {
+    const found = new Set([...(e.innerText || '').matchAll(says)]
+      .map(m => Number((m[1] || m[2]).replaceAll(',', ''))));
+    if (found.size) return found.size === 1 ? [...found][0] : null;
+  }
+  return null;
+}"""
+
+
+def stated_total(table: Locator) -> int | None:
+    """How many rows the page itself says the list has."""
+    total = table.evaluate(_TOTAL_JS)
+    return None if total is None else int(total)

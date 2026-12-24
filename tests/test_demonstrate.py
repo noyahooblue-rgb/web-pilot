@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -156,7 +157,12 @@ def show(
             step(page)
 
     return demonstrate(
-        site + path, name="demo", inputs={"version": V1}, vault=vault, headless=True, on_page=person
+        site + path,
+        name="demo",
+        inputs={"version": V1, "batch": "DEMO-unused"},
+        vault=vault,
+        headless=True,
+        on_page=person,
     )
 
 
@@ -169,6 +175,7 @@ def test_the_flow_works_for_the_next_version(
     assert [s["action"] for s in demo.flow["steps"]] == [
         *("goto", "select", "fill", "click", "click", "read_table")
     ]
+    assert list(demo.flow["inputs"]) == ["version"]
     assert demo.headers == ["模块", "提交号"] and len(demo.seen) == 2 and not demo.writes
 
     state = tmp_path / "state.bin"
@@ -203,14 +210,17 @@ def test_rows_from_before_the_query_are_never_the_answer(
             press_bar(page, "只有一页")
 
         demo = show(other, vault, person)
-        assert demo.writes == [f"POST {other}/api/orders"]
+        sent = f"POST {other}/api/orders?v=&b="
+        assert demo.writes == [sent]
         with pytest.raises(DemonstrationError, match="/api/orders"):
             verify(
                 demo, {"version": V1}, tmp_path, vault_path=tmp_path / "state.bin", headless=True
             )
         # Once the person confirmed that it only queries, the same steps work.
         with_query = allow_queries(demo, demo.writes)
-        assert with_query.flow["query_posts"] == [f"{other}/api/orders"]
+        assert with_query.flow["query_posts"] == [
+            {"url": f"{other}/api/orders", "query": [["v", ""], ["b", ""]]}
+        ]
         state = tmp_path / "state.bin"
         result = verify(with_query, {"version": V1}, tmp_path, vault_path=state, headless=True)
         assert not result.blocked_requests
@@ -227,6 +237,73 @@ def test_a_password_box_voids_the_recording(site: str, vault: EncryptedStorageSt
     with pytest.raises(DemonstrationError, match="密码框") as caught:
         show(site, vault, types_it, path="/pw")
     assert SECRET not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        '<input id="p" style="-webkit-text-security:disc" placeholder="PINX">',
+        '<input id="p" type="text" autocomplete="current-password">',
+        '<input id="p" autocomplete="one-time-code" placeholder="6 digits">',
+        '<input id="p" name="userPwd">',
+        '<label>动态口令 <input id="p"></label>',
+        """<input id="p" type="password"><i id="eye" onclick="p.type='text'">eye</i>""",
+        # Frameworks often put a new element there instead.
+        """<input id="p" type="password"><i id="eye"
+           onclick="p.outerHTML='<input id=p type=text>'">eye</i>""",
+    ],
+)
+def test_a_secret_in_any_kind_of_box_voids_the_recording(box: str) -> None:
+    class Secret(BaseHTTPRequestHandler):
+        def log_message(self, *_: Any) -> None: ...
+
+        def do_GET(self) -> None:
+            table = "<table><thead><tr><th>A</th></tr></thead>"
+            table += "<tbody><tr><td>row1</td></tr></tbody></table>"
+            body = f'<!doctype html><meta charset="utf-8">{box}<button>go</button>{table}'.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def person(page: Page) -> None:
+        page.set_default_timeout(3000)
+        if "eye" in box:
+            page.locator("#eye").click()
+        page.keyboard.press("Tab")  # no click on the box itself
+        page.locator("#p").focus()
+        page.keyboard.type(SECRET)
+        page.get_by_role("button", name="go").click()
+        page.wait_for_timeout(300)
+        if not page.get_by_role("button", name="到了，选表格").is_visible():
+            return  # the recording ended itself
+        press_bar(page, "到了，选表格")
+        page.get_by_text("row1").click()
+        press_bar(page, "只有一页")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Secret)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(DemonstrationError, match="密码框") as caught:
+            demonstrate(
+                f"http://127.0.0.1:{server.server_port}/",
+                name="d",
+                inputs={},
+                headless=True,
+                on_page=person,
+            )
+        assert SECRET not in str(caught.value)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_an_address_with_a_ticket_is_neither_kept_nor_repeated() -> None:
+    for url in (f"http://127.0.0.1:9/?ticket={SECRET}", f"http://127.0.0.1:9/?q={SECRET}"):
+        with pytest.raises(DemonstrationError) as caught:
+            demonstrate(url, name="d", inputs={}, headless=True)
+        assert SECRET not in "".join(traceback.format_exception(caught.value))
 
 
 @pytest.mark.parametrize("where", ["iframe", "popup"])

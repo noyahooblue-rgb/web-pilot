@@ -84,12 +84,31 @@ WATCH_JS = r"""
 
   // ---- what the person does ----------------------------------------------------------------
 
+  // A secret is not always typed into a password box: the box may show its text on demand, be a
+  // text field drawn as dots, or be known by its purpose or name only.
+  const secretBoxes = new WeakSet(), secretPlaces = new Set();
+  const SECRET = /密码|口令|验证码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp)\b/i;
+
+  function lookForSecrets(e) { // before the page reacts to the event, e.g. to "show password"
+    const root = e.composedPath()[0].getRootNode?.() || document;
+    for (const el of root.querySelectorAll('input[type=password]')) { secretBoxes.add(el); secretPlaces.add(path(el)); }
+  }
+
+  function secret(el) {
+    if (!el.matches('input, textarea') || /^(checkbox|radio|submit|button|reset|image|file)$/.test(el.type)) return false;
+    return el.type === 'password' || secretBoxes.has(el) || secretPlaces.has(path(el))
+      || /password|one-time-code|cc-/.test(el.autocomplete)
+      || (getComputedStyle(el).webkitTextSecurity || 'none') !== 'none'
+      || [el.name, el.id, el.placeholder, el.title, el.getAttribute('aria-label'), fieldLabel(el)].some(t => SECRET.test(t || ''));
+  }
+
   const ACTS = 'button, a, input, select, textarea, summary, li, [role], [onclick]';
 
   function flush(el) {
     if (!el || !el.matches || !el.matches('input, textarea') || sent.get(el) === el.value) return;
     if (/^(checkbox|radio|submit|button|reset|image|file|hidden|password)$/.test(el.type) || el.readOnly) return;
     if (!sent.has(el) && el.value === el.defaultValue) return;
+    if (secret(el)) return send({ kind: 'password' });
     sent.set(el, el.value);
     send({ kind: 'fill', value: el.value, ...describe(el) });
   }
@@ -99,7 +118,7 @@ WATCH_JS = r"""
   function guard(e) { // a page that cannot be recorded
     const el = e.composedPath()[0];
     if (!(el instanceof Element)) return true;
-    if (el.matches('input[type=password]')) { send({ kind: 'password' }); return true; }
+    if (secret(el)) { send({ kind: 'password' }); return true; }
     if (!top_) { send({ kind: 'iframe' }); return true; }
     if (el.matches('input[type=file]')) { send({ kind: 'file' }); return true; }
     if (el.isContentEditable) { send({ kind: 'editor' }); return true; }
@@ -137,6 +156,9 @@ WATCH_JS = r"""
     }
     return true;
   }
+
+  for (const type of ['pointerdown', 'keydown', 'focusin', 'input'])
+    window.addEventListener(type, lookForSecrets, true);
 
   for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup'])
     window.addEventListener(type, pick, true);

@@ -11,6 +11,8 @@ from typing import Any
 import jsonschema
 import yaml
 
+from web_pilot.query_post import QueryPost, from_data
+
 # R1: default danger keywords (may be appended to, NEVER removed).
 DEFAULT_DANGER_KEYWORDS: tuple[str, ...] = (
     "提交",
@@ -45,6 +47,17 @@ VALID_ACTIONS: tuple[str, ...] = (
 )
 
 FLOW_JSON_SCHEMA: dict[str, Any] = {
+    "$defs": {
+        "pairs": {
+            "type": "array",
+            "items": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 2,
+                "maxItems": 2,
+            },
+        }
+    },
     "type": "object",
     "required": ["name", "version", "level", "sites", "steps"],
     "additionalProperties": False,
@@ -67,7 +80,20 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
         },
         "login": {"type": ["string", "null"]},
         "login_path": {"type": "string"},
-        "query_posts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "query_posts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["url"],
+                "additionalProperties": False,
+                "properties": {
+                    "url": {"type": "string", "minLength": 1},
+                    "query": {"$ref": "#/$defs/pairs"},
+                    "form": {"$ref": "#/$defs/pairs"},
+                    "json": {},
+                },
+            },
+        },
         "extra_danger_keywords": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
@@ -206,7 +232,7 @@ class FlowDefinition:
     outputs: dict[str, str] = field(default_factory=dict)
     login: str | None = None
     login_path: str | None = None
-    query_posts: tuple[str, ...] = ()
+    query_posts: tuple[QueryPost, ...] = ()
     extra_danger_keywords: tuple[str, ...] = ()
     hitl_selectors: tuple[str, ...] = ()
     hitl_keywords: tuple[str, ...] = ()
@@ -296,8 +322,18 @@ def _validate_login_path(path: str, danger_words: tuple[str, ...]) -> str:
     return path
 
 
-def _validate_query_post(url: str, sites: tuple[str, ...], danger_words: tuple[str, ...]) -> str:
-    """One address that a readonly flow may POST to because a person confirmed it only queries."""
+def _validate_query_post(
+    raw: dict[str, Any],
+    sites: tuple[str, ...],
+    danger_words: tuple[str, ...],
+    inputs: dict[str, Any],
+) -> QueryPost:
+    """One request that a readonly flow may POST because a person confirmed that it only queries."""
+    try:
+        entry = from_data(raw)
+    except ValueError as exc:
+        raise FlowValidationError(str(exc)) from exc
+    url = entry.url
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.query or parts.fragment:
         raise FlowValidationError(f"query_posts needs plain http(s) addresses without query: {url}")
@@ -313,7 +349,13 @@ def _validate_query_post(url: str, sites: tuple[str, ...], danger_words: tuple[s
 
     if not is_site_allowed(url, sites):
         raise FlowValidationError(f"query_posts address is not in sites: {url}")
-    return url
+    word = entry.changing()
+    if word is not None:
+        raise FlowValidationError(f"query_posts names a changing operation ('{word}'): {url}")
+    unknown = entry.inputs() - set(inputs)
+    if unknown:
+        raise FlowValidationError(f"query_posts uses unknown inputs {sorted(unknown)}: {url}")
+    return entry
 
 
 def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCandidate, ...]:
@@ -411,7 +453,8 @@ def validate_flow_data(data: Any) -> FlowDefinition:
         login_path = _validate_login_path(str(data["login_path"]), danger_words)
 
     query_posts = tuple(
-        _validate_query_post(str(url), sites, danger_words) for url in data.get("query_posts") or []
+        _validate_query_post(raw, sites, danger_words, data.get("inputs") or {})
+        for raw in data.get("query_posts") or []
     )
     if query_posts and level != "readonly":
         raise FlowValidationError("query_posts is for readonly flows only")

@@ -45,6 +45,7 @@ from web_pilot.live_page import (
     at_end,
     rows_after_click,
     settled_rows,
+    stated_total,
 )
 from web_pilot.net_guard import (
     BlockedRequest,
@@ -405,6 +406,9 @@ def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
     """Read a table with a single round trip."""
     data = table_loc.evaluate(_TABLE_JS)
     headers = [str(h).strip() for h in data["headers"]]
+    named = [h for h in headers if h]
+    if len(set(named)) != len(named):
+        raise IncompleteError("two columns of the table have the same name")
     rows_out: list[dict[str, str]] = []
     for raw_cells in data["rows"]:
         cells = [str(c).strip() for c in raw_cells]
@@ -552,7 +556,9 @@ def run(
         in_login_step = [False]
         if flow.level == "readonly":
             # S4 network-level readonly fallback (shared implementation, see net_guard).
-            install_readonly_guard(context, in_login_step, query_posts=flow.query_posts)
+            install_readonly_guard(
+                context, in_login_step, query_posts=flow.query_posts, inputs=run_inputs
+            )
             if policy_for(context) is None:
                 close_gated(context)
                 raise RuntimeError("network guard is not installed on the run's context")
@@ -607,6 +613,8 @@ def run(
                         ReasonCode.SITE_BLOCKED,
                         ReasonCode.HUMAN_NEEDED,
                         ReasonCode.CREDENTIAL_ERROR,
+                        # The list may stand at a later page now: a retry would lose the first.
+                        ReasonCode.INCOMPLETE,
                     }:
                         break
                 assert step_ev is not None
@@ -785,7 +793,7 @@ def _execute_step(
         return None
 
     if step.action in {"click", "fill", "select", "check", "press"}:
-        traffic.begin()
+        traffic.touch()
 
     try:
         if step.confirm == "human" and step.action not in {"click", "read_table"}:
@@ -1119,14 +1127,22 @@ def _execute_step(
 
             def _rows() -> list[dict[str, str]]:
                 table, _ = _resolve_locator(page, step.target)
-                return [] if table is None else _read_table_rows(page, table)
+                if table is None:
+                    raise IncompleteError("the table is gone")
+                return _read_table_rows(page, table)
 
             wait_s = step_timeout / 1000.0
             shown = settled_rows(traffic, _rows, wait_s)
-            all_rows = _scrub_rows(shown, secrets)
+            all_rows = list(shown)
+            table, _ = _resolve_locator(page, step.target)
+            total = None if table is None else stated_total(table)
             page_no = 1
             while step.next_target:
                 next_loc, _ = _resolve_locator(page, step.next_target)
+                if next_loc is None and any(
+                    _build_locator(page, c).count() for c in step.next_target
+                ):
+                    raise IncompleteError("the next-page button is hidden or not the only one")
                 if next_loc is None or at_end(next_loc):
                     break
                 if page_no >= step.max_pages:
@@ -1173,8 +1189,10 @@ def _execute_step(
                 if more is None:
                     break
                 shown, page_no = more, page_no + 1
-                all_rows.extend(_scrub_rows(shown, secrets))
-            step_output = all_rows
+                all_rows.extend(shown)
+            if total is not None and total != len(all_rows):
+                raise IncompleteError(f"the page says {total} rows, {len(all_rows)} were read")
+            step_output = _scrub_rows(all_rows, secrets)
 
         elif step.action == "download":
             loc, idx = _resolve_locator(page, step.target)

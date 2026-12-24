@@ -17,9 +17,11 @@ Human window
     requests stay blocked.
 
 Confirmed queries
-    Many list pages query with POST. The flow may name such addresses in ``query_posts`` after a
-    person confirmed each one during the recording. Only a POST to exactly that origin and path goes
-    out, and not when its body names a changing operation: one address can serve many operations.
+    Many list pages query with POST. The flow may name such requests in ``query_posts`` after a
+    person confirmed each one during the recording. A POST goes out only if its address, query
+    string and body are the ones confirmed (query_post.py says which places may differ), it comes
+    from the page itself (no frame, no worker) and no header asks for another method. A redirect in
+    answer to it is cut off, because the browser would send the body on to the next address.
 
 Audit
     Every POST that is let through is recorded (method, origin + path, reason code). Never the
@@ -38,24 +40,20 @@ Sites (WB6)
 from __future__ import annotations
 
 import posixpath
-import re
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import SplitResult, unquote, urlsplit
 
 from playwright.sync_api import BrowserContext, Locator, Page
+from playwright.sync_api import Error as PlaywrightError
 
 from web_pilot.flow import matches_danger_keyword
+from web_pilot.query_post import QueryPost, ShapeError, matches, read_request
 
-#: A whole word of a request body that names a change, e.g. of a GraphQL or RPC operation.
-_CHANGING_RE = re.compile(
-    rb"\b(mutation|create|insert|update|delete|remove|submit|approve|publish|execute|save)\b",
-    re.IGNORECASE,
-)
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 LOGIN_WINDOW_SECONDS = 30.0
 LOGIN_MAX_POSTS = 3
@@ -211,14 +209,24 @@ class LoginPolicy:
             self.allowed.append(AllowedRequest(m, record_target(url), code))
         return True
 
-    def allows_query(self, request: Any, query_posts: frozenset[str]) -> bool:
+    def allows_query(
+        self, request: Any, query_posts: tuple[QueryPost, ...], inputs: Mapping[str, str]
+    ) -> bool:
         """True for a query that a person confirmed; recorded. Never refuses by itself."""
         url = str(request.url)
-        if str(request.method).upper() != "POST" or record_target(url) not in query_posts:
+        if str(request.method).upper() != "POST" or not query_posts:
             return False
-        if any("method-override" in name.lower() for name in request.headers):
+        headers = {str(k).lower(): str(v) for k, v in request.headers.items()}
+        if any("method" in name for name in headers):  # X-HTTP-Method and its relatives
             return False
-        if _CHANGING_RE.search(request.post_data_buffer or b""):
+        body = request.post_data_buffer
+        if body is None and headers.get("content-length", "0") != "0":
+            return False  # there is a body, but it cannot be seen
+        try:
+            seen = read_request(url, headers.get("content-type", ""), body or b"")
+        except ShapeError:
+            return False
+        if not any(matches(entry, seen, inputs) for entry in query_posts):
             return False
         with self._lock:
             self.allowed.append(AllowedRequest("POST", record_target(url), "CONFIRMED_QUERY"))
@@ -259,19 +267,34 @@ def install_readonly_guard(
     context: BrowserContext,
     in_login_step: list[bool],
     *,
-    query_posts: tuple[str, ...] = (),
+    query_posts: tuple[QueryPost, ...] = (),
+    inputs: Mapping[str, Any] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> LoginPolicy:
     """Install the guard on `context`. `in_login_step[0]` says a login action is running."""
     policy = LoginPolicy(clock=clock)
     _POLICIES[context] = policy
-    confirmed = frozenset(record_target(url) for url in query_posts)
+    values = {k: str(v) for k, v in (inputs or {}).items()}
+    watched: weakref.WeakSet[Page] = weakref.WeakSet()
+    if query_posts:
+        context.on("page", lambda page: _cut_redirects(context, page, query_posts, policy, watched))
+
+    def _from_page(request: Any) -> bool:
+        try:
+            frame = request.frame
+            return frame.parent_frame is None and frame.page in watched
+        except PlaywrightError:  # a worker, or a page that is only being opened
+            return False
 
     def _guard(route: Any) -> None:
         request = route.request
         method = str(request.method).upper()
         url = str(request.url)
-        if method in SAFE_METHODS or policy.allows_query(request, confirmed):
+        if method in SAFE_METHODS or (
+            query_posts
+            and _from_page(request)
+            and policy.allows_query(request, query_posts, values)
+        ):
             route.continue_()
         elif (in_login_step[0] or policy.in_human_window) and policy.allows(method, url):
             route.continue_()
@@ -282,6 +305,42 @@ def install_readonly_guard(
 
     context.route("**/*", _guard)
     return policy
+
+
+def _cut_redirects(
+    context: BrowserContext,
+    page: Page,
+    query_posts: tuple[QueryPost, ...],
+    policy: LoginPolicy,
+    watched: weakref.WeakSet[Page],
+) -> None:
+    """Stop at the answer of a confirmed address if it is a redirect.
+
+    A route handler is not asked again for the next hop, so the browser itself is told to hold these
+    answers. Until that is in place no query of the page goes out.
+    """
+    cdp = context.new_cdp_session(page)
+
+    def held(event: dict[str, Any]) -> None:
+        code = event.get("responseStatusCode") or 0
+        request = event["request"]
+        if 300 <= code < 400 and str(request["method"]).upper() not in SAFE_METHODS:
+            policy.refuse(request["method"], request["url"], "a confirmed query was redirected")
+            cdp.send(
+                "Fetch.failRequest",
+                {"requestId": event["requestId"], "errorReason": "BlockedByClient"},
+            )
+        else:
+            cdp.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+
+    cdp.on("Fetch.requestPaused", held)
+    patterns = [
+        {"urlPattern": entry.url.replace("*", "\\*").replace("?", "\\?") + "*"}
+        | {"requestStage": "Response"}
+        for entry in query_posts
+    ]
+    cdp.send("Fetch.enable", {"patterns": patterns})
+    watched.add(page)
 
 
 def arm_login(
