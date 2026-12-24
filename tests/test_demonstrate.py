@@ -362,7 +362,7 @@ def test_an_address_with_a_ticket_is_neither_kept_nor_repeated() -> None:
 
 LIST = """<!doctype html><meta charset="utf-8"><table><thead><tr><th>A</th></tr></thead>
 <tbody id="t"><tr><td>OLD</td></tr></tbody></table><script>
-const show = a => t.innerHTML = a.map(m => `<tr><td>${m}</td></tr>`).join('');
+let show = a => t.innerHTML = a.map(m => `<tr><td>${m}</td></tr>`).join('');
 const get = (u, f = () => {}) =>
   fetch(u).then(r => { if (!r.ok) throw 0; return r.json(); }).then(f);
 </script>"""
@@ -540,13 +540,23 @@ n.onclick = () => setTimeout(() => get('/api/list?page=' + (k + 1), next), SLOW)
         assert pages == ["p0", "p1"] or result.reason == ReasonCode.INCOMPLETE, pages
 
 
+NUMBERED = """<script>let from = 1;
+document.querySelector('thead tr').innerHTML = '<th>#</th><th>A</th>';
+show = a => { t.innerHTML = a.map((v, i) => `<tr><td>${from + i}</td><td>${v}</td></tr>`).join('');
+  from += a.length; };</script>"""
+
+
+@pytest.mark.parametrize("numbered", [False, True])
 @pytest.mark.parametrize("second", [["b"], ["a", "b"], ["c"]])
 def test_a_row_that_comes_again_on_the_next_page_hides_another(
-    second: list[str], tmp_path: Path
+    second: list[str], numbered: bool, tmp_path: Path
 ) -> None:
     """A new row pushed the list on by one, so the total still fits."""
-    html = """<p>共 %d 条</p><button id="n">下一页</button><script>show(['a', 'b']);
+    html = (
+        NUMBERED * numbered
+        + """<p>共 %d 条</p><button id="n">下一页</button><script>show(['a', 'b']);
 n.onclick = () => get('/api/list?page=1', () => { n.disabled = true; show(%s); });</script>"""
+    )
     html = html % (2 + len(second), json.dumps(second))
     result = record_and_replay(html, lambda _: None, tmp_path, paged=True)[1]
     if second == ["c"]:
@@ -555,24 +565,69 @@ n.onclick = () => get('/api/list?page=1', () => { n.disabled = true; show(%s); }
         assert (result.status, result.reason) == ("failed", ReasonCode.INCOMPLETE), result.outputs
 
 
-@pytest.mark.parametrize("label", ["AccessKey", "API key", "应用密钥", "备注"])
-def test_a_key_in_an_ordinary_box_is_never_kept(label: str, tmp_path: Path) -> None:
-    key = "FAKE9Xy2Zp8Qw4Mn7Vb3Rt6Kl1"
+KEY = "FAKE9Xy2Zp8Qw4Mn7Vb3Rt6Kl1"
 
+
+@pytest.mark.parametrize(
+    ("label", "name", "typed", "kept"),
+    [
+        ("AccessKey", "", "FAKE-1", False),
+        ("API key", "", "FAKE-1", False),
+        ("应用密钥", "", "FAKE-1", False),
+        ("授权码", "", "FAKE-1", False),
+        ("AK", "", "FAKE-1", False),
+        ("编号", "apiKey1", "FAKE-1", False),
+        ("编号", "accessKeyId", "FAKE-1", False),
+        ("备注", "", KEY, False),
+        ("备注", "", "FAKE!demo#words!only", False),
+        ("备注", "", "FAKEonlyTwoDigits12", False),
+        ("App ID", "appId", "10023", True),
+        ("凭证号", "", "10023", True),
+        ("模块", "", "demo-order-service-api", True),
+    ],
+)
+def test_a_key_in_an_ordinary_box_is_never_kept(
+    label: str, name: str, typed: str, kept: bool, tmp_path: Path
+) -> None:
     def person(page: Page) -> None:
         page.locator("#k").click()
-        page.keyboard.type(key)
+        page.keyboard.type(typed)
         page.keyboard.press("Tab")
 
-    html = f"<label>{label} <input id=k></label>"
+    html = (
+        f"<script>get('/api/list', show)</script><label>{label} <input id=k name='{name}'></label>"
+    )
+    if kept:
+        demo = record_and_replay(html, person, tmp_path)[0]
+        assert typed in json.dumps(demo.flow["steps"])
+        return
     with pytest.raises(DemonstrationError, match="密码框|像密钥") as caught:
         record_and_replay(html, person, tmp_path)
-    assert key not in "".join(traceback.format_exception(caught.value))
+    assert typed not in "".join(traceback.format_exception(caught.value))
+
+
+APPROVALS = """<table class="demo"><thead><tr><th>处理人</th><th>意见</th></tr></thead>
+<tbody><tr><td>甲</td><td>同意</td></tr></tbody></table>"""
+
+
+@pytest.mark.parametrize("change", ["another table is left", "another table is in its place"])
+def test_another_table_is_never_read_for_the_one_shown(change: str, tmp_path: Path) -> None:
+    left = "document.querySelector('table').outerHTML = OTHER"
+    before = "document.querySelector('table').insertAdjacentHTML('beforebegin', OTHER)"
+    html = """<script>document.querySelector('table').className = 'demo';
+get('/api/list', a => { show(a); if ('DEMO_B44'.endsWith('5')) CHANGE; });</script>"""
+    html = html.replace("CHANGE", left if "left" in change else before)
+    html = html.replace("OTHER", json.dumps(APPROVALS).replace("</", "<\\/"))
+    path = "/?v=DEMO_B44"
+    demo, result, _ = record_and_replay(
+        html, lambda _: None, tmp_path, path=path, inputs=NOW, later=THEN
+    )
+    assert result.status == "failed", result.outputs
+    assert demo.flow["steps"][-1]["columns"] == ["A"]
 
 
 def test_a_notice_above_the_table_does_not_hide_it(tmp_path: Path) -> None:
-    html = """<script>const box = document.createElement('div'); box.className = 'demo-table';
-box.append(document.querySelector('table')); document.body.append(box);
+    html = """<script>document.querySelector('table').className = 'demo-table';
 get('/api/list', a => { show(a);
   if ('DEMO_B44'.endsWith('5')) document.body.prepend(document.createElement('div')); });
 </script>"""

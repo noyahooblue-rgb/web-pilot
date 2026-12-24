@@ -112,7 +112,7 @@ _WATCH_JS = r"""
   // A secret is not always typed into a password box: the box may show its text on demand, be a
   // text field drawn as dots, or be known by its purpose or name only.
   const secretBoxes = new WeakSet(), secretPlaces = new Set();
-  const SECRET = /密码|口令|密钥|秘钥|凭证|凭据|(access|api|app|private|session)[\s_-]?(key|id)\b|credential|jwt|验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp)\b/i;
+  const SECRET = /密码|口令|密钥|秘钥|授权码|鉴权码|签名|凭[证据](?!编?号)|(access|api|app|private|session)[\s_-]?key|(access|session)[\s_-]?id|credential|jwt|验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp|ak|sk)\b/i;
 
   function lookForSecrets(e) { // before the page reacts to the event, e.g. to "show password"
     const root = e.composedPath()[0].getRootNode?.() || document;
@@ -152,10 +152,10 @@ _WATCH_JS = r"""
   }
 
   // A table or title without an id of its own: by its kind, while it is the only one. A notice
-  // above it would change its place.
+  // above it would change its place. Any table at all is not enough: it may be another one.
   function kind(el) {
     const tag = el.tagName.toLowerCase(), name = [...el.classList].find(stable);
-    return [name && `${tag}.${CSS.escape(name)}`, /^(table|h[1-3])$/.test(tag) && tag]
+    return [name && `${tag}.${CSS.escape(name)}`, /^h[1-3]$/.test(tag) && tag]
       .filter(v => v && one(v)).map(value => ({ strategy: 'css', value }));
   }
 

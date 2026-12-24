@@ -48,7 +48,7 @@ class IncompleteError(RuntimeError):
 
 
 class OtherVersionError(IncompleteError):
-    """The page does not say, or does not say yet, that these rows are the ones asked for."""
+    """The page does not show, or does not show yet, that these rows are the ones asked for."""
 
 
 def shown_address(url: str) -> str:
@@ -307,6 +307,20 @@ def settled_rows(loaded: Loaded, traffic: Traffic, read: Callable[[], Rows], lim
         if time.monotonic() >= deadline:
             raise problem
         traffic.pause()
+
+
+def repeats(before: Rows, more: Rows) -> bool:
+    """Whether the next page has a row of an earlier one again, perhaps with another row number."""
+
+    def number(column: str) -> bool:
+        cells = [row.get(column) for row in more]
+        return before[0].get(column) == "1" and any(
+            cells == [str(first + i) for i in range(len(more))] for first in (1, len(before) + 1)
+        )
+
+    kept = [c for c in more[0] if not number(c)] or list(more[0])
+    earlier = [[row.get(c) for c in kept] for row in before]
+    return any([row[c] for c in kept] in earlier for row in more)
 
 
 def rows_after_click(

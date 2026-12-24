@@ -351,6 +351,8 @@ def _written(
             if "choice" in action and action["value"] != value:
                 value += f"（{action['value']}）"
             lines.append((str(action["label"]), value))
+    if session.table is not None:
+        lines.append(("表格的列", "、".join(h for h in session.table["headers"] if h)))
     shown = [f"{name}：{value}" for name, value in lines]
     varying = [s for s in shown if templated(s, inputs) != s]
     requests = [f"请求：{a.shown()}" for a in answers]
@@ -424,6 +426,17 @@ def _fixed(text: str, inputs: dict[str, str]) -> str:
     return templated(text, inputs)
 
 
+def _like_a_key(value: str) -> bool:
+    """What a person typed is less often a key than a field of a request, but costs more."""
+    if len(value) < 16 or not value.isascii() or " " in value:
+        return False
+    mixed = any(
+        all(re.search(kind, run) for kind in ("[a-z]", "[A-Z]", "[0-9]"))
+        for run in re.findall(r"[A-Za-z0-9]{16,}", value)
+    )
+    return made_up(value) or mixed or bool(re.search(r"[!#$%^&*]", value))
+
+
 def _value(action: dict[str, Any], inputs: dict[str, str]) -> str:
     text = str(action["value"])
     # The value of a choice may be a number that says nothing; what the person saw says more.
@@ -431,12 +444,20 @@ def _value(action: dict[str, Any], inputs: dict[str, str]) -> str:
     if shown and _fixed(shown, inputs) != shown:
         return templated(shown, inputs)
     kept = _fixed(text, inputs)
-    if action["kind"] == "fill" and made_up(kept):
+    if action["kind"] == "fill" and _like_a_key(kept):
         raise DemonstrationError(
             f"“{str(action.get('label', ''))[:40]}”里填的内容像密钥，不能写进流程，这次录制作废。"
             "如果是单号或日期这类每张单不同的内容，也不能录，请照常手工填写"
         )
     return kept
+
+
+def _column(name: str, inputs: dict[str, str]) -> str:
+    if _fixed(name, inputs) != name:
+        raise DemonstrationError(
+            f"表格的列名“{name[:40]}”里有这张单的内容，换一张单就对不上，不能录。请照常手工填写"
+        )
+    return name
 
 
 #: A place in the page is a number too, but not the value of an input.
@@ -502,6 +523,7 @@ def build_flow(
         "intent": "读取表格",
         "action": "read_table",
         "target": _target(table["target"], inputs),
+        "columns": [_column(str(h), inputs) for h in table["headers"]],
         "loaded_by": table["loaded_by"],
     }
     shows = table["shows"]

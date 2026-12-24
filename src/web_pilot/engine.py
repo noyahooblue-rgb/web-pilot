@@ -8,7 +8,7 @@ import re
 import shutil
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -45,6 +45,7 @@ from web_pilot.live_page import (
     OtherVersionError,
     Traffic,
     at_end,
+    repeats,
     rows_after_click,
     settled_rows,
     stated_total,
@@ -423,10 +424,13 @@ def _read_table_rows(
     strict: bool = False,
     shows: Shows | None = None,
     inputs: dict[str, Any] | None = None,
+    columns: Sequence[str] = (),
 ) -> list[dict[str, str]]:
     """Read a table with a single round trip, and what the page says about the version with it."""
     data = table_loc.evaluate(_TABLE_JS, *([] if shows is None else [shows.at]))
     headers = [str(h).strip() for h in data["headers"]]
+    if columns and headers != list(columns):
+        raise OtherVersionError("the table has other columns than the one that was recorded")
     named = [h for h in headers if h]
     if len(set(named)) != len(named):
         raise IncompleteError("two columns of the table have the same name")
@@ -1159,7 +1163,12 @@ def _execute_step(
                 if table is None:
                     raise IncompleteError("the table is gone")
                 return _read_table_rows(
-                    page, table, strict=loaded.strict, shows=step.shows, inputs=inputs
+                    page,
+                    table,
+                    strict=loaded.strict,
+                    shows=step.shows,
+                    inputs=inputs,
+                    columns=step.columns,
                 )
 
             evidence = step.loaded_by.filled(inputs) if step.loaded_by is not None else None
@@ -1224,7 +1233,7 @@ def _execute_step(
                 if more is None:
                     break
                 # The list moved while it was paged through: this row pushed another one out.
-                if loaded.strict and any(row in all_rows for row in more):
+                if loaded.strict and repeats(all_rows, more):
                     raise IncompleteError(f"page {page_no + 1} repeats a row of an earlier page")
                 shown, page_no = more, page_no + 1
                 all_rows.extend(shown)

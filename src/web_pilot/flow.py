@@ -175,6 +175,7 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
                         },
                         "oneOf": [{"required": ["at", "text"]}, {"required": ["column"]}],
                     },
+                    "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                     "confirm": {"type": "string", "enum": ["human", "none"]},
                     "retries": {"type": "integer", "minimum": 0},
                     "timeout_ms": {"type": "integer", "minimum": 100},
@@ -237,6 +238,7 @@ class FlowStep:
     max_pages: int = 1
     loaded_by: Evidence | None = None
     shows: Shows | None = None
+    columns: tuple[str, ...] = ()
     confirm: str = "none"
     retries: int = 0
     timeout_ms: int | None = None
@@ -317,7 +319,7 @@ def _validate_fast_path(level: str, steps: list[FlowStep]) -> None:
                     f"fast_path: step '{st.id}' must locate its target with CSS only",
                     step_id=st.id,
                 )
-            if st.next_target or st.loaded_by is not None or st.shows is not None:
+            if st.next_target or st.loaded_by is not None or st.shows is not None or st.columns:
                 raise FlowValidationError(
                     f"fast_path: step '{st.id}' needs a browser", step_id=st.id
                 )
@@ -574,6 +576,9 @@ def validate_flow_data(data: Any) -> FlowDefinition:
             if shows.text and _VAR_REF_RE.findall(shows.text) != [f"input.{shows.input}"]:
                 raise FlowValidationError("shows.text must name its input once", step_id=sid)
 
+        if raw_step.get("columns") and action != "read_table":
+            raise FlowValidationError("columns is for read_table only", step_id=sid)
+
         parsed_steps.append(
             FlowStep(
                 id=sid,
@@ -594,6 +599,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
                 max_pages=int(raw_step.get("max_pages", 1)),
                 loaded_by=loaded_by,
                 shows=shows,
+                columns=tuple(raw_step.get("columns") or ()),
                 confirm=confirm,
                 retries=int(raw_step.get("retries", 0)),
                 timeout_ms=int(raw_step["timeout_ms"]) if raw_step.get("timeout_ms") else None,
@@ -695,6 +701,7 @@ def diff_flows(old_flow: FlowDefinition, new_flow: FlowDefinition) -> FlowDiff:
                     "max_pages",
                     "loaded_by",
                     "shows",
+                    "columns",
                     "confirm",
                 )
                 if getattr(prev, fld) != getattr(s, fld)
