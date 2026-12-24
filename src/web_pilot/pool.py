@@ -25,6 +25,8 @@ External browser
 ``browser_source`` is called whenever the pool needs a browser. It can return a browser the
 pool did not start (for example one living in the operator's desktop session). The pool then
 never closes it; it only asks the source again when the browser it got has disconnected.
+Start it for the flows alone and with the arguments ``engine._BROWSER_ARGS``: without them a page
+in Chrome 128 can send a write past the readonly guard.
 """
 
 from __future__ import annotations

@@ -28,7 +28,8 @@ Two gates
     judges. What it lets out it registers, and a second gate holds every request of the whole
     browser: anything else than a read goes on only as a registered one, once. What nobody
     registered is refused, whatever sent it. For plain http the SiteGate asks a third time.
-    While a readonly flow runs, no other context of the same browser can write.
+    While a readonly flow runs, a page opened later in another context of the same browser cannot
+    write either. A page that was open before may still do so.
 
 Audit
     Every POST that is let through is recorded (method, origin + path, reason code). Never the
