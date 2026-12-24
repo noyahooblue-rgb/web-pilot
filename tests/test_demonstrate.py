@@ -47,7 +47,7 @@ async function query() {
 }
 </script>"""
 
-ORDER = """<!doctype html><meta charset="utf-8"><title>DEMO</title><h1>发版单</h1>
+ORDER = """<!doctype html><meta charset="utf-8"><title>DEMO</title><h1>发版单 ORDER</h1>
 <div class="grid"><table><thead><tr><th>模块</th><th>提交号</th></tr></thead></table>
 <table><tbody></tbody></table></div><button id="next">下一页</button>
 <script>
@@ -97,7 +97,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps([f"{order[-3:]}-m{n}{i}" for i in "ab"])
         else:
             page = ORDER if unquote(parts.path).startswith("/order/") else SEARCH
-            body = page.replace("METHOD", json.dumps(self.method))
+            order = unquote(parts.path).split("/")[-1]
+            body = page.replace("METHOD", json.dumps(self.method)).replace("ORDER", order)
         data = body.encode()
         self.send_response(200)
         self.send_header("Content-Type", kind)
@@ -145,10 +146,12 @@ def pick_the_table(page: Page) -> None:
     press_bar(page, "到了，选表格")
     page.get_by_text("c-B44-m0a").click()
     page.get_by_role("button", name="下一页").click()
+    page.get_by_role("heading", name="发版单").click()
 
 
 def nothing_secret(page: Page) -> None:
     expect(page.get_by_text(f"版本：{V1}")).to_be_visible()  # what was typed, to look over
+    expect(page.get_by_text(f"version：“发版单 {V1}”")).to_be_visible()
     press_bar(page, "没有，保存")
 
 
@@ -164,6 +167,7 @@ def show(
         site + path,
         name="demo",
         inputs={"version": V1, "batch": "DEMO-unused"},
+        versions=["version"],
         vault=vault,
         headless=True,
         on_page=person,
@@ -243,7 +247,9 @@ def test_the_recording_keeps_what_loaded_the_table(
 
 def test_a_typed_secret_can_be_taken_back(site: str, vault: EncryptedStorageStateVault) -> None:
     def person(page: Page) -> None:
+        page.evaluate(f"document.body.insertAdjacentHTML('afterbegin', '<h1>{V1}</h1>')")
         type_and_pick(page, SECRET, "OLD")
+        page.get_by_role("heading").click()
         press_bar(page, "有，作废")
 
     with pytest.raises(DemonstrationError, match="作废") as caught:
@@ -256,14 +262,17 @@ def test_an_input_that_is_too_short_to_tell_is_not_guessed(
 ) -> None:
     def person(page: Page) -> None:
         page.set_default_timeout(5000)
+        page.evaluate("document.body.insertAdjacentHTML('afterbegin', '<h1>DEMO_B44</h1>')")
         type_and_pick(page, "1", "OLD")
+        page.get_by_role("heading").click()
         press_bar(page, "没有，保存")
 
     with pytest.raises(DemonstrationError, match="分不清"):
         demonstrate(
             f"{site}/",
             name="d",
-            inputs={"batch": "1"},
+            inputs={"batch": "1", "version": "DEMO_B44"},
+            versions=["version"],
             vault=vault,
             headless=True,
             on_page=person,
@@ -371,21 +380,28 @@ def record_and_replay(
     broken: Broken = lambda _: False,
     paged: bool = False,
 ) -> tuple[Demonstration, RunResult, str]:
-    """Record on a small site, then replay after the server stopped answering ``broken`` paths."""
+    """Record on a small site, then replay after the server stopped answering ``broken`` paths.
+
+    With inputs, the page has a heading with the version, and is about the later one in the replay.
+    """
     replaying = threading.Event()
+    title = "<h1>发版单 DEMO_B44</h1>" if inputs else ""
+    after = (later or NOW)["version"]
 
     class Site(BaseHTTPRequestHandler):
         def log_message(self, *_: Any) -> None: ...
 
         def do_GET(self) -> None:
             data = self.path.startswith("/api")
-            body, code = (LIST + html).encode(), 200
+            shown = LIST + title + html
+            if replaying.is_set():
+                shown = shown.replace("DEMO_B44", after)
+            body, code = shown.encode(), 200
             if data:
                 if "slow" in self.path:
                     time.sleep(1.5)
                 query = parse_qs(urlsplit(self.path).query)
-                found = orders(query.get("id", [""])[0], replaying.is_set())
-                body = json.dumps(found or [f"NEW{query.get('v', [''])[0]}"]).encode()
+                body = json.dumps([f"NEW{query.get('v', [''])[0]}"]).encode()
                 code = 500 if replaying.is_set() and broken(self.path) else 200
             self.send_response(code)
             kind = "application/json" if data else "text/html; charset=utf-8"
@@ -409,7 +425,9 @@ def record_and_replay(
             page.locator("#n").click()
         else:
             press_bar(page, "只有一页")
-        page.wait_for_timeout(200)
+        if inputs and page.get_by_role("button", name="网页上没有写").is_visible():
+            page.get_by_role("heading").click()
+        page.wait_for_timeout(300)
         if page.get_by_role("button", name="没有，保存", exact=True).is_visible():
             bar.append(page.get_by_text("下面这些会写进流程").inner_text())
             press_bar(page, "没有，保存")
@@ -421,6 +439,7 @@ def record_and_replay(
             f"http://127.0.0.1:{server.server_port}{path}",
             name="d",
             inputs=inputs or {},
+            versions=["version"] if inputs else [],
             headless=True,
             on_page=person,
         )
@@ -431,13 +450,6 @@ def record_and_replay(
     finally:
         server.shutdown()
         server.server_close()
-
-
-def orders(asked: str, later: bool) -> list[str]:
-    """The numbers of a website's orders say nothing about the version."""
-    if asked == "all":
-        return ["DEMO_B46", "DEMO_B45"] if later else ["DEMO_B44"]
-    return [f"rows of DEMO_B{asked[-2:]}"] if asked else []
 
 
 def ask(page: Page) -> None:
@@ -480,42 +492,7 @@ def test_any_part_of_the_list_that_fails_is_noticed(
     assert (bad[1].status, bad[1].reason) == ("failed", ReasonCode.INCOMPLETE), bad[1].outputs
 
 
-def beside(row: str, box: str = "") -> str:
-    """A list of versions, each with a button that is called the same."""
-    button = "<button onclick=\"get('/api/rows?id=90${v.slice(-2)}', show)\">查看</button>"
-    cells = row % ("${v}", button)
-    return f"""{box}<div id="o"></div><script>
-get('/api/orders?id=all', vs => o.innerHTML = vs.map(v => `{cells}`).join(''))</script>"""
-
-
-def look(page: Page) -> None:
-    if page.locator("#v").count():
-        page.locator("#v").click()
-        page.keyboard.type("DEMO_B44")
-    page.get_by_role("button", name="查看").click()
-
-
-TABLE_ROW = "<table><tbody><tr><td>%s</td><td>%s</td></tr></tbody></table>"
-CARD = "<div class=card><span>%s</span>%s</div>"
 NOW, THEN = {"version": "DEMO_B44"}, {"version": "DEMO_B45"}
-
-
-def test_a_button_is_found_in_the_row_of_the_version(tmp_path: Path) -> None:
-    html = beside(TABLE_ROW)
-    result = record_and_replay(html, look, tmp_path / "a", inputs=NOW, later=THEN)[1]
-    assert result.status == "passed", result.error
-    assert result.outputs["rows"] == [{"A": "rows of DEMO_B45"}]
-    gone = record_and_replay(html, look, tmp_path / "b", inputs=NOW, later={"version": "DEMO_B4"})
-    assert (gone[1].status, gone[1].reason) == ("failed", ReasonCode.PAGE_CHANGED)
-
-
-def test_a_button_on_a_card_is_never_guessed(tmp_path: Path) -> None:
-    with pytest.raises(DemonstrationError, match="没有用到这张单"):
-        record_and_replay(beside(CARD), look, tmp_path, inputs=NOW)
-    # Found by its name while there is one card, but two cards are no reason to take the first.
-    html = beside(CARD, "<input id=v>")
-    result = record_and_replay(html, look, tmp_path, inputs=NOW, later=THEN)[1]
-    assert (result.status, result.reason) == ("failed", ReasonCode.PAGE_CHANGED)
 
 
 def test_the_table_cannot_be_picked_while_it_loads(tmp_path: Path) -> None:
@@ -538,16 +515,20 @@ def test_a_later_reload_must_answer_too(tmp_path: Path) -> None:
     assert result.outputs["rows"] == [{"A": "NEW"}], result.error
 
 
-def test_polling_is_not_taken_for_the_next_page(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("total", "slow"), [("", 2000), ("<p>共 3 条</p>", 2200)])
+def test_polling_is_not_taken_for_the_next_page(total: str, slow: int, tmp_path: Path) -> None:
     html = """<button id="n">下一页</button><script>let k = 0, c = 0;
 const draw = () => show([`p${k} ${c}`]);
 get('/api/list?page=0', draw); setInterval(() => get('/api/state', () => { c++; draw(); }), 700);
-const second = () => { k = 1; n.disabled = true; draw(); };
-n.onclick = () => setTimeout(() => get('/api/list?page=1', second), 2000);
-</script>"""
-    result = record_and_replay(html, lambda _: None, tmp_path, paged=True)[1]
+const next = () => { k++; n.disabled = k == LAST; draw(); };
+n.onclick = () => setTimeout(() => get('/api/list?page=' + (k + 1), next), SLOW);
+</script>""".replace("SLOW", str(slow)).replace("LAST", "2" if total else "1")
+    result = record_and_replay(total + html, lambda _: None, tmp_path, paged=True)[1]
     pages = [r["A"][:2] for r in result.outputs.get("rows", [])]
-    assert pages == ["p0", "p1"] or result.reason == ReasonCode.INCOMPLETE, pages
+    if total:
+        assert pages == ["p0", "p1", "p2"], result.error
+    else:
+        assert pages == ["p0", "p1"] or result.reason == ReasonCode.INCOMPLETE, pages
 
 
 SELECT = """<select id="q" onchange="get('/api/list?v=' + this.value, show)">
@@ -558,7 +539,7 @@ get('/api/list?v=' + new URLSearchParams(location.search).get('batch'), show)</s
 
 def links(*names: str) -> str:
     return "".join(
-        f"""<a href="#" onclick="get('/api/list?v={n[-3:]}', show)">{n}</a> """ for n in names
+        f"""<a href="#" onclick="get('/api/list?v=' + this.text, show)">{n}</a> """ for n in names
     )
 
 
@@ -572,10 +553,10 @@ def choose(page: Page) -> None:
     [
         (SELECT % "<option>2</option>", choose, "/", "2"),
         (links("8831"), lambda p: p.get_by_text("8831").click(), "/", "8831"),
-        (links(V1.lower()), lambda p: p.get_by_text(V1.lower()).click(), "/", V1),
+        (links("demo-x"), lambda p: p.get_by_text("demo-x").click(), "/", "DEMO-X"),
         (FROM_ADDRESS, lambda _: None, "/?batch=2", "2"),
         # Too long a text to find it by: only its place would be kept.
-        (links(f"{V1} {'x' * 90}"), lambda p: p.get_by_text(V1).click(), "/", V1),
+        (links(f"DEMO-X {'x' * 90}"), lambda p: p.get_by_text("DEMO-X").click(), "/", "DEMO-X"),
     ],
     ids=["choice", "link", "other case", "address", "place"],
 )
@@ -583,25 +564,24 @@ def test_what_may_belong_to_this_order_only_is_refused(
     html: str, act: Callable[[Page], None], path: str, value: str, tmp_path: Path
 ) -> None:
     with pytest.raises(DemonstrationError, match="分不清|会点错"):
-        record_and_replay(html, act, tmp_path, path=path, inputs={"order": value})
+        record_and_replay(html, act, tmp_path, path=path, inputs=NOW | {"order": value})
 
 
 @pytest.mark.parametrize(
     ("html", "act"),
     [
-        (links("DEMO_B44", "DEMO_B45"), lambda p: p.get_by_text("DEMO_B44").click()),
-        # What the person sees is the batch; its value is a number of the website.
-        (SELECT % "<option value=B44>批次 B44</option><option value=B45>批次 B45</option>", choose),
+        (links("DEMO_B44"), lambda p: p.get_by_role("link", name="DEMO_B44").click()),
+        # What the person sees is the version; its value is a number of the website.
+        (SELECT % "<option value=DEMO_B45>批次 DEMO_B44</option>", choose),
     ],
     ids=["link", "choice"],
 )
 def test_the_next_order_gets_its_own_list(
     html: str, act: Callable[[Page], None], tmp_path: Path
 ) -> None:
-    now, then = {"batch": "B44"}, {"batch": "B45"}
-    result = record_and_replay(html, act, tmp_path, inputs=now, later=then)[1]
+    result = record_and_replay(html, act, tmp_path, inputs=NOW, later=THEN)[1]
     assert result.status == "passed", result.error
-    assert result.outputs["rows"] == [{"A": "NEWB45"}]
+    assert result.outputs["rows"] == [{"A": "NEWDEMO_B45"}]
 
 
 def test_secrets_of_the_page_are_not_kept_and_the_rest_is_shown(tmp_path: Path) -> None:
@@ -638,12 +618,11 @@ def test_searches_while_typing_and_polling_do_not_void_the_proof(tmp_path: Path)
 
     def person(page: Page) -> None:
         page.locator("#q").click()
-        page.keyboard.type("B44", delay=150)
+        page.keyboard.type("DEMO_B44", delay=150)
 
-    now, then = {"batch": "B44"}, {"batch": "B45"}
-    demo, result, _ = record_and_replay(html, person, tmp_path, inputs=now, later=then)
+    demo, result, _ = record_and_replay(html, person, tmp_path, inputs=NOW, later=THEN)
     assert result.status == "passed", (result.error, demo.flow["steps"][-1])
-    assert result.outputs["rows"] == [{"A": "NEWB45"}]
+    assert result.outputs["rows"] == [{"A": "NEWDEMO_B45"}]
 
 
 @pytest.mark.parametrize("where", ["iframe", "popup"])

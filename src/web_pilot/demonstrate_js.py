@@ -2,13 +2,30 @@
 
 # ruff: noqa: E501
 
-WATCH_JS = r"""
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+
+from web_pilot.shown_version import LINES_JS
+
+
+def watch_js(versions: Iterable[str] = ()) -> str:
+    """The script for a recording in which the page has to name one of these versions."""
+    return _WATCH_JS.replace("__VERSIONS__", json.dumps(list(versions))).replace(
+        "__LINES__", LINES_JS
+    )
+
+
+_WATCH_JS = r"""
 // Runs in every page of a recording window. Sends what the person did; never the value of a
 // password box. The bar in the corner is the only thing it adds to the page.
 (() => {
   if (window.__wpInstalled) return;
   window.__wpInstalled = true;
   const top_ = window === window.top;
+  const VERSIONS = __VERSIONS__;
+  const linesExcept = __LINES__;
   let mode = 'walk';
   let written = [];
   let host = null;
@@ -65,21 +82,9 @@ WATCH_JS = r"""
     return clean(copy.textContent);
   }
 
-  // Elements that are called the same, as a person sees them.
-  const named = (within, label) => [...within.querySelectorAll(ACTS)].filter(e =>
-    clean(e.getAttribute('aria-label') || (e.tagName === 'INPUT' ? e.value : e.innerText)) === label);
-
-  // One of several cards with the same button: the place of the card says nothing.
-  function inCard(el, label) {
-    for (let e = el.parentElement; e && e !== document.body; e = e.parentElement)
-      for (const other of e.parentElement?.children || [])
-        if (other !== e && other.tagName === e.tagName && other.className === e.className
-          && named(other, label).length) return true;
-    return false;
-  }
+  const ROW = 'tr, li, [role=row]';
 
   function describe(el) {
-    const row = el.closest('tr, li, [role=row]');
     const target = [], tag = el.tagName.toLowerCase();
     const testId = el.getAttribute('data-testid');
     if (testId) target.push({ strategy: 'test_id', value: testId });
@@ -96,12 +101,10 @@ WATCH_JS = r"""
       }
     }
     target.push(...attributes(el));
-    // Inside a list the place says nothing: other rows will be there next time. And what has a
-    // name of its own is found by it, or not at all: its place may be another one's by then.
-    const name = clean(label), byName = target.some(t => t.strategy === 'role' || t.strategy === 'text');
-    if (!row && !(byName && (named(document, name).length <= 1 || inCard(el, name))))
-      target.push({ strategy: 'css', value: path(el) });
-    return { target, label: name, row: row ? clean(row.innerText).slice(0, 2000) : '' };
+    // Inside a list the place says nothing: other rows will be there next time. Elsewhere it may
+    // be another one's by then as well, which the check of the version notices.
+    if (!el.closest(ROW)) target.push({ strategy: 'css', value: path(el) });
+    return { target, label: clean(label) };
   }
 
   // ---- what the person does ----------------------------------------------------------------
@@ -158,21 +161,94 @@ WATCH_JS = r"""
       if (cells.some(c => c.length !== names.length)) return null;
       const target = attributes(e);
       target.push({ strategy: 'css', value: path(e) });
-      return { headers: names, target, rows: cells.map(c => Object.fromEntries(names.map((n, i) => [n, c[i]]))) };
+      return { table: e, headers: names, target, rows: cells.map(c => Object.fromEntries(names.map((n, i) => [n, c[i]]))) };
     }
     return null;
   }
 
+  // ---- where the page names the version ----------------------------------------------------
+
+  const holds = el => VERSIONS.some(v => el.textContent.includes(v));
+
+  // The smallest elements that show a version.
+  function places(el, skip) {
+    if (skip && el.matches(skip)) return [];
+    const inside = [...el.children].filter(c => !c.matches('script, style, noscript, template') && holds(c));
+    if (inside.length) return inside.flatMap(c => places(c, skip));
+    return shown(el) && VERSIONS.some(v => clean(el.innerText).includes(v)) ? [el] : [];
+  }
+
+  // Since when each of them has been there, to tell what the website answered from an echo of what
+  // the person typed or clicked: an echo is there before any answer.
+  const since = new Map(), acts = [], answers = [];
+  const place = el => path(el) + '\n' + clean(el.innerText);
+
+  function look() {
+    const seen = new Set();
+    if (document.body && holds(document.body))
+      for (const el of places(document.body, ROW)) {
+        const key = place(el);
+        seen.add(key);
+        if (!since.has(key)) since.set(key, performance.now());
+      }
+    for (const key of [...since.keys()]) if (!seen.has(key)) since.delete(key);
+  }
+
+  function echo(el) {
+    look();
+    const from = since.get(place(el)), act = acts.filter(t => t <= from).pop();
+    return act !== undefined && !answers.some(t => t >= act && t <= from);
+  }
+
+  if (top_ && VERSIONS.length) {
+    new MutationObserver(look).observe(document, { subtree: true, childList: true, characterData: true,
+      attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+    new PerformanceObserver(list => {
+      for (const e of list.getEntries())
+        if (/^(fetch|xmlhttprequest|script|iframe)$/.test(e.initiatorType)) answers.push(e.responseEnd);
+    }).observe({ type: 'resource', buffered: true });
+    for (const type of ['pointerdown', 'keydown'])
+      window.addEventListener(type, e => { if (e.isTrusted && !ours(e)) acts.push(performance.now()); }, true);
+  }
+
+  let picked = null; // the table to read
+  const again = '这里没有单独写着这张单的版本号，请点只写着版本号的地方';
+
+  function pickVersion(el) {
+    const about = linesExcept([picked, host]);
+    if (picked.contains(el)) {
+      const cell = el.closest('td'), row = cell && cell.closest('tr');
+      if (!row) return draw('请点表格里写着版本号的那一格，不要点表头');
+      const names = [...picked.querySelectorAll('thead th:not(.gutter)')].map(h => h.innerText.trim());
+      return send({ kind: 'shows', column: names[[...row.querySelectorAll('td')].indexOf(cell)] || '', ...about });
+    }
+    let e = el;
+    while (!holds(e) && getComputedStyle(e).display === 'inline' && e.parentElement) e = e.parentElement;
+    const found = holds(e) ? places(e) : [];
+    if (found.length !== 1 || !document.contains(found[0])) return draw(again);
+    const spot = found[0];
+    if (spot.matches('select, option, textarea') || spot.querySelector('select, input, textarea') || spot.isContentEditable)
+      return draw('输入框和下拉选项里的不算，请点网页查出来的版本号');
+    if (spot.closest(ROW)) return draw('别的列表里的不算，请点标题，或要读的表格里的版本号');
+    if (echo(spot)) return draw('这一处在网站回答之前就写着版本号，只是照抄你填的内容，不能用来核对，请换一处');
+    send({ kind: 'shows', at: path(spot), text: clean(spot.innerText), ...about });
+  }
+
   function pick(e) {
-    if (ours(e) || !top_ || (mode !== 'table' && mode !== 'next')) return false;
+    if (ours(e) || !top_ || !['table', 'next', 'shows'].includes(mode)) return false;
     e.preventDefault();
     e.stopImmediatePropagation();
     if (e.type !== 'click') return true;
     const el = e.composedPath()[0];
     if (mode === 'table') {
       const found = grid(el);
-      if (found) send({ kind: 'table', ...found });
-      else draw('这里不是能读的表格（要有表头，每行列数和表头一致），请点表格里的一行');
+      if (found) {
+        const { table, ...what } = found;
+        picked = table;
+        send({ kind: 'table', ...what });
+      } else draw('这里不是能读的表格（要有表头，每行列数和表头一致），请点表格里的一行');
+    } else if (mode === 'shows') {
+      pickVersion(el);
     } else {
       const button = el.closest('button, a, [role=button], li') || el;
       send({ kind: 'next', target: describe(button).target });
@@ -228,6 +304,7 @@ WATCH_JS = r"""
     walk: ['正在录制：照平时那样走到要读的列表', ['到了，选表格', 'table']],
     table: ['请点一下表格里的任意一行', ['还没到，继续走', 'walk']],
     next: ['请点一下“下一页”按钮', ['只有一页', 'check']],
+    shows: ['请点一下网页上写着这张单版本号的地方：标题，或表格里写着版本号的那一格。回放时靠它核对没有读错单', ['网页上没有写', 'missing']],
     check: ['下面这些会写进流程，别人也能看到。里面有没有密码、口令？', ['没有，保存', 'done'], ['有，作废', 'secret']],
     done: ['好了，窗口会自动关闭'],
   };

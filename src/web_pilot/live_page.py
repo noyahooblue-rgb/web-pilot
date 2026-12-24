@@ -47,6 +47,10 @@ class IncompleteError(RuntimeError):
     """Rows are, or may be, missing."""
 
 
+class OtherVersionError(IncompleteError):
+    """The page does not say, or does not say yet, that these rows are the ones asked for."""
+
+
 def shown_address(url: str) -> str:
     """For messages: no query string, and no ";jsessionid=..." in the path."""
     return re.sub(r";[^/]*", "", record_target(url))
@@ -241,6 +245,12 @@ class Loaded:
 
         return any(map(another, log[since:]))
 
+    def repeated(self, since: int) -> bool:
+        """Whether the page asked again for what it had asked for before."""
+        log = self._traffic.log
+        before = {identity(s.request.url) for s in log[:since]}
+        return any(identity(s.request.url) in before for s in log[since:])
+
     def _broken(self) -> list[str]:
         # An address that never answered while recording (a counter, a picture of the day) says
         # nothing about the list. A blocked write may well be the query itself.
@@ -283,14 +293,18 @@ def at_end(next_button: Locator) -> bool:
 def settled_rows(loaded: Loaded, traffic: Traffic, read: Callable[[], Rows], limit: float) -> Rows:
     """The rows of the page that is showing, once it has finished loading."""
     deadline = time.monotonic() + limit
-    loaded.settle(deadline)
-    while not (rows := read()):
-        # No row can mean "none", "not yet" or "something went wrong", and nothing tells them apart.
-        if time.monotonic() >= deadline:
-            raise IncompleteError("the table has no rows")
-        traffic.pause()
+    while True:
         loaded.settle(deadline)
-    return rows
+        # No row can mean "none", "not yet" or "something went wrong", and nothing tells them apart.
+        problem = IncompleteError("the table has no rows")
+        try:
+            if rows := read():
+                return rows
+        except OtherVersionError as exc:
+            problem = exc
+        if time.monotonic() >= deadline:
+            raise problem
+        traffic.pause()
 
 
 def rows_after_click(
@@ -312,7 +326,13 @@ def rows_after_click(
     while True:
         asked = loaded.asked(started)
         loaded.settle(deadline, all_answers=False)
-        rows = read()
+        try:
+            rows = read()
+        except OtherVersionError:
+            if time.monotonic() >= deadline:
+                raise
+            traffic.pause()
+            continue
         if not asked and loaded.asked(started):
             continue  # just now: these rows are older than the answer
         now = time.monotonic()
@@ -320,9 +340,11 @@ def rows_after_click(
         waited = now - clicked >= min(PAGER_SECONDS, limit)
         if waited and rows and not asked and loaded.strict and total is None:
             raise IncompleteError("the next page was not asked for, and no total tells the end")
-        if rows and rows != before and (waited or (asked and not loaded.strict)):
+        # A running state was asked for meanwhile, so nobody knows what changed the rows.
+        unsure = loaded.strict and not asked and loaded.repeated(started)
+        if rows and rows != before and (waited or (asked and not loaded.strict)) and not unsure:
             return rows
-        if waited and rows and not asked:
+        if waited and rows == before and not asked:
             return None
         if now >= deadline:
             raise IncompleteError(f"page {page_no} did not load")

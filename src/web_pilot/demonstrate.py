@@ -1,6 +1,8 @@
 """Record a readonly flow by watching a person do it once. No model, no password.
 
-The person walks to a list in a visible browser, points at the table and at its "next page" button.
+The person walks to a list in a visible browser, points at the table, at its "next page" button and
+at the place where the page names the version. A replay reads the table only while the same place
+names the version of that run (see shown_version.py); a page without such a place is refused.
 What comes out is an ordinary flow file; it still has to pass the flow checks and a replay
 (:func:`verify`) before anybody relies on it.
 
@@ -14,8 +16,8 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -23,7 +25,7 @@ from urllib.parse import unquote, urlsplit
 from playwright.sync_api import Browser, BrowserContext, Page, Request, sync_playwright
 
 from web_pilot.credentials import EncryptedStorageStateVault
-from web_pilot.demonstrate_js import WATCH_JS
+from web_pilot.demonstrate_js import watch_js
 from web_pilot.engine import RunResult, _launch_chromium, run
 from web_pilot.flow import validate_flow_data
 from web_pilot.live_page import Sent, Traffic, shown_address
@@ -37,6 +39,7 @@ from web_pilot.load_proof import (
     templated,
 )
 from web_pilot.net_guard import SAFE_METHODS, record_target
+from web_pilot.shown_version import Shows, distinctive, named_versions, written_as
 
 MAX_PAGES = 100
 #: Things a replay cannot do yet; the recording stops at once instead of failing later.
@@ -53,22 +56,30 @@ class DemonstrationError(RuntimeError):
     """The recording cannot be used; the text is for the person who recorded it."""
 
 
+class _PickAnotherError(RuntimeError):
+    """The place that the person pointed at does not name the version; another one may."""
+
+
 @dataclass(frozen=True)
 class Demonstration:
     flow: dict[str, Any]
     headers: list[str]
     #: The rows that were on the screen when the person pointed at the table.
     seen: list[dict[str, str]]
+    #: How the page names the version: "column", "page" or "" (see RunResult.version_from).
+    version_from: str = ""
     #: Requests other than reads that the pages sent; a readonly replay blocks them.
     writes: list[str] = field(default_factory=list)
 
 
 @dataclass
 class _Session:
-    mode: str  # signin | walk | table | next | done
+    mode: str  # signin | walk | table | next | shows | check | done
+    versions: dict[str, str] = field(default_factory=dict)
     actions: list[dict[str, Any]] = field(default_factory=list)
     table: dict[str, Any] | None = None
     next_target: list[dict[str, Any]] = field(default_factory=list)
+    shows: Shows | None = None
     acted: int = 0  # how many actions there were so far; a repeated one keeps its latest number
     picked_at: float = 0.0
     problem: str = ""
@@ -83,12 +94,20 @@ class _Session:
         if event.get("kind") == "table" and self.loading():
             note = "网页还在加载，请等它显示完，再点一次表格里的任意一行"
             return {"mode": self.mode, "written": [], "note": note}
-        self._take(event)
+        try:
+            self._take(event)
+        except _PickAnotherError as exc:
+            return {"mode": self.mode, "written": [], "note": str(exc)}
+        except DemonstrationError as exc:
+            self.problem, self.mode = str(exc), "done"
         if self.mode == "check" and before != "check":
             try:
                 self.written = self.review()
             except DemonstrationError as exc:
                 self.problem, self.mode = str(exc), "done"
+            else:
+                if self.versions and self.shows is None:
+                    self.mode = "shows"
         return {"mode": self.mode, "written": self.written if self.mode == "check" else []}
 
     def _take(self, event: dict[str, Any]) -> None:
@@ -97,6 +116,11 @@ class _Session:
             if self.mode != "signin":
                 self.problem = UNSUPPORTED[kind]
                 self.mode = "done"
+        elif kind == "mode" and event["mode"] == "missing":
+            raise DemonstrationError(
+                "这个网页上没有写这张单的版本号，程序没法核对读到的是不是这张单，"
+                "所以不能录。请照常手工填写"
+            )
         elif kind == "mode":
             self.mode = str(event["mode"])
         elif kind == "secret":
@@ -109,6 +133,9 @@ class _Session:
         elif kind == "next":
             self.next_target = list(event["target"])
             self.mode = "check"
+        elif kind == "shows" and self.mode == "shows" and self.table is not None:
+            self.shows = _shows(event, self.versions, self.table["rows"])
+            self.mode = "check"
         elif kind in ("click", "fill", "select", "press") and self.mode == "walk":
             last = self.actions[-1] if self.actions else None
             if last and kind in ("fill", "select") and last["kind"] == kind:
@@ -118,13 +145,44 @@ class _Session:
             self.actions.append(event | {"no": self.acted})
 
 
+def _shows(event: dict[str, Any], versions: dict[str, str], rows: list[dict[str, str]]) -> Shows:
+    """The place that the person pointed at, if a replay can tell the version by it."""
+    if "column" in event:
+        column = str(event["column"])
+        cells = {row.get(column, "") for row in rows}
+        named = [name for name, version in versions.items() if cells == {version}]
+        if not column or not named:
+            raise _PickAnotherError(
+                "这一列不是每一行都只写着这张单的版本号，不能用来核对，请换一处"
+            )
+        shows = Shows(named[0], column=column)
+    else:
+        found = written_as(str(event["text"]), versions)
+        if found is None:
+            raise _PickAnotherError(
+                "这一处的版本号和这张单的不完全一样，或旁边还有别的数字，请点只写着版本号的地方"
+            )
+        shows = Shows(found[0], at=str(event["at"]), text=found[1])
+    if event["blind"]:
+        raise DemonstrationError(
+            "网页里嵌着别的网站的页面，程序查不了里面有没有别的版本号，所以不能录。请照常手工填写"
+        )
+    also, others = named_versions(event["lines"], versions)
+    if others:
+        raise DemonstrationError(
+            f"网页上除了要读的表格，还写着别的版本号：{'、'.join(others[:5])}。"
+            "程序分不清读到的是哪一个，所以不能录。请换到只写着这张单的页面，或照常手工填写"
+        )
+    return replace(shows, also=tuple(sorted(also - {shows.input})))
+
+
 def _open(browser: Browser, session: _Session, state: dict[str, Any] | None) -> BrowserContext:
     kwargs: dict[str, Any] = {"no_viewport": True}
     if state is not None:
         kwargs["storage_state"] = state
     context = browser.new_context(**kwargs)
     context.expose_binding("__wpEvent", lambda _source, event: session.handle(event))
-    context.add_init_script(WATCH_JS)
+    context.add_init_script(watch_js(session.versions.values()))
     return context
 
 
@@ -178,6 +236,7 @@ def demonstrate(
     *,
     name: str,
     inputs: dict[str, str],
+    versions: Sequence[str] = (),
     vault: EncryptedStorageStateVault | None = None,
     headless: bool = False,
     timeout_s: float = 1800.0,
@@ -186,14 +245,22 @@ def demonstrate(
     """Watch the person walk from ``url`` to a list.
 
     ``inputs`` are the values of this one run that change with every order, such as the version;
-    wherever the person uses one of them, the flow refers to the input instead.
+    wherever the person uses one of them, the flow refers to the input instead. ``versions`` names
+    those of them that are versions: the way has to use one, and the page has to show one.
     """
+    if any(inputs.values()) and not any(inputs.get(name) for name in versions):
+        raise ValueError("versions must name the inputs that hold the version")
+    numbers = {name: inputs[name] for name in versions if inputs.get(name)}
+    if len(set(numbers.values())) != len(numbers):
+        raise DemonstrationError("这张单有两个版本号是一样的，程序分不清。请换一张各不相同的单来录")
+    if not all(map(distinctive, numbers.values())):
+        raise DemonstrationError("版本号太短，或不是字母加数字，程序没法拿它核对，请照常手工填写")
     parts = urlsplit(url)
     # The part behind "#" counts too: many pages keep their own address there.
     fields = re.findall(r"([^?&#;/=]+)=", f"{parts.path}?{parts.query}#{parts.fragment}")
     if parts.username or parts.password or any(secret_name(unquote(k)) for k in fields):
         raise DemonstrationError("起始网址里带着登录票据。请先登录，再换成不带票据的网址")
-    session = _Session("walk")
+    session = _Session("walk", numbers)
     hosts: dict[str, None] = {}
     writes: dict[str, None] = {}
     answers: list[Answer] = []
@@ -246,7 +313,11 @@ def demonstrate(
         name,
         inputs,
         session.actions,
-        session.table | {"loaded_by": {"answers": [a.as_data() for a in answers]}},
+        session.table
+        | {
+            "loaded_by": {"answers": [a.as_data() for a in answers]},
+            "shows": session.shows and session.shows.as_data(),
+        },
         session.next_target,
         hosts,
     )
@@ -255,15 +326,15 @@ def demonstrate(
     except ValueError as exc:
         raise DemonstrationError(f"录下来的步骤不能用：{exc}") from exc
     ways = [[s.get("url"), s.get("value"), s.get("target")] for s in flow["steps"]]
-    if any(inputs.values()) and "{input." not in json.dumps(ways):
+    if numbers and not any(f"{{input.{name}}}" in json.dumps(ways) for name in numbers):
         raise DemonstrationError(
-            "这次录制没有用到这张单的任何值（如版本号），换一张单读到的还是同样的内容。"
-            "请从搜索版本号开始重新录"
+            "这次录制没有用到这张单的版本号，换一张单读到的还是同样的内容。请从搜索版本号开始重新录"
         )
     return Demonstration(
         flow=flow,
         headers=[str(h) for h in session.table["headers"]],
         seen=[dict(r) for r in session.table["rows"]],
+        version_from="" if session.shows is None else "column" if session.shows.column else "page",
         writes=list(writes),
     )
 
@@ -284,7 +355,12 @@ def _written(
     requests = [f"请求：{a.shown()}" for a in answers]
     varying += [r for r in requests if "{input." in r]
     fixed = [s for s in [*shown, *requests] if s not in varying]
-    return ["【随单变化】", *(varying or ["无"]), "【每张单都一样】", *(fixed or ["无"])]
+    check = []
+    if (at := session.shows) is not None:
+        where = f"表格“{at.column}”列的每一格" if at.column else f"“{at.text}”"
+        where = where.replace(f"{{input.{at.input}}}", inputs[at.input])
+        check = ["【核对版本号】", f"每次都要写着这张单的 {at.input}：{where}"]
+    return [*check, "【随单变化】", *(varying or ["无"]), "【每张单都一样】", *(fixed or ["无"])]
 
 
 def _answers(
@@ -360,10 +436,7 @@ def _value(action: dict[str, Any], inputs: dict[str, str]) -> str:
 _PLACE_RE = re.compile(r":nth-child\(\d+\)")
 
 
-def _target(
-    raw: list[dict[str, Any]], inputs: dict[str, str], row: str = ""
-) -> list[dict[str, Any]]:
-    """``row`` is the text of the row that the element is in, if any."""
+def _target(raw: list[dict[str, Any]], inputs: dict[str, str]) -> list[dict[str, Any]]:
     target = []
     for cand in raw:
         new = dict(cand)
@@ -384,21 +457,7 @@ def _target(
             "有一步点的东西只能按它在网页上的位置，或按这张单的编号找到，换一张单会点错，不能录。"
             "请改点写着版本号的链接，或照常手工填写"
         )
-    if varying:
-        return varying
-    # "查看" beside a version: look for it in the row of that version only.
-    around = templated(row, inputs)
-    mine = [key for key in inputs if f"{{input.{key}}}" in around]
-    if not mine:
-        return target
-    name = max(mine, key=lambda key: len(inputs[key]))
-    beside = [c | {"row": f"{{input.{name}}}"} for c in target if c["strategy"] != "css"]
-    if not beside:
-        raise DemonstrationError(
-            "有一步点的东西没有文字，旁边写着这张单的值，换一张单会点错，不能录。"
-            "请改点写着版本号的链接，或照常手工填写"
-        )
-    return beside
+    return varying or target
 
 
 def build_flow(
@@ -421,7 +480,7 @@ def build_flow(
             "id": f"s{no}",
             "intent": f"{verbs[kind]} {what}".strip(),
             "action": kind,
-            "target": _target(action["target"], inputs, str(action.get("row", ""))),
+            "target": _target(action["target"], inputs),
         }
         if what != str(action.get("label", "")) and "{input." not in json.dumps(step["target"]):
             raise DemonstrationError(
@@ -438,6 +497,9 @@ def build_flow(
         "target": _target(table["target"], inputs),
         "loaded_by": table["loaded_by"],
     }
+    shows = table["shows"]
+    if shows:
+        read["shows"] = shows
     if next_target:
         read |= {"next": _target(next_target, inputs), "max_pages": MAX_PAGES}
     steps.append(read)
@@ -448,7 +510,10 @@ def build_flow(
         "sites": sorted(hosts),
         # Only what the way needs: the next order may lack the others.
         "inputs": {
-            key: "随发版单变化" for key in inputs if f"{{input.{key}}}" in json.dumps(steps)
+            key: "随发版单变化"
+            for key in inputs
+            if f"{{input.{key}}}" in json.dumps(steps)
+            or (shows and key in [shows["input"], *shows["also"]])
         },
         "outputs": {"rows": "{steps.rows.out}"},
         "steps": steps,

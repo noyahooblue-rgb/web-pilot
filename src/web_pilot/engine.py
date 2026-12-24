@@ -42,6 +42,7 @@ from web_pilot.hitl import detect_human_needed
 from web_pilot.live_page import (
     IncompleteError,
     Loaded,
+    OtherVersionError,
     Traffic,
     at_end,
     rows_after_click,
@@ -58,6 +59,7 @@ from web_pilot.net_guard import (
     policy_for,
 )
 from web_pilot.sanitize import sanitize_error, scrub_secrets
+from web_pilot.shown_version import LINES_JS, Shows
 from web_pilot.site_gate import close_gated, gate_for, is_site_allowed, new_gated_context
 
 _VAR_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_.:-]+)\}")
@@ -168,6 +170,9 @@ class RunResult:
     fast_path_fallback_reason: str = ""
     # every request the network guards refused (method, origin + path, reason), in order
     blocked_requests: list[BlockedRequest] = field(default_factory=list)
+    #: Where the pages of the tables named the version: "" (not checked), "column" (in every row)
+    #: or "page" (beside the table, whose rows a person should compare with the website).
+    version_from: str = ""
 
 
 # One definition, shared with the site gate (WB6).
@@ -226,12 +231,8 @@ def _resolve_value(
     return _VAR_TOKEN_RE.sub(_repl, template), used_cred
 
 
-def _build_locator(root: Page, cand: LocatorCandidate) -> Locator:
+def _build_locator(page: Page, cand: LocatorCandidate) -> Locator:
     st = cand.strategy
-    page: Page | Locator = root
-    if cand.row:
-        whole = re.compile(rf"(?<![A-Za-z0-9]){re.escape(cand.row)}(?![A-Za-z0-9])")
-        page = root.locator("tr, li, [role=row]").filter(has_text=whole)
     if st == "role":
         if cand.name:
             return page.get_by_role(cand.role, name=cand.name, exact=cand.exact)  # type: ignore[arg-type]
@@ -256,9 +257,7 @@ def _fill_in(
         return _INPUT_REF_RE.sub(lambda m: str(inputs.get(m.group(1), m.group(0))), raw)
 
     return tuple(
-        c
-        if c.strategy == "css"
-        else replace(c, name=text(c.name), value=text(c.value), row=text(c.row))
+        c if c.strategy == "css" else replace(c, name=text(c.name), value=text(c.value))
         for c in candidates
     )
 
@@ -393,13 +392,21 @@ def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
         raise
 
 
-_TABLE_JS = """(table) => ({
+_TABLE_JS = """(table, at) => ({
   // a "gutter" is the header's filler above the scroll bar, not a column
   headers: [...table.querySelectorAll('thead th:not(.gutter)')].map(e => e.innerText),
   rows: [...table.querySelectorAll('tbody tr')].map(
     tr => [...tr.querySelectorAll('td')].map(e => e.innerText)
   ),
-})"""
+  // at: nothing, or where the page names the version ("" for a column); see shown_version.py
+  view: at == null ? null : {
+    ...LINES([table]),
+    spots: (at ? [...document.querySelectorAll(at)] : []).filter(e => {
+      const box = e.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && getComputedStyle(e).visibility === 'visible';
+    }).map(e => e.innerText.replace(/\\s+/g, ' ').trim()),
+  },
+})""".replace("LINES", f"({LINES_JS})")
 
 
 def _scrub_rows(rows: list[dict[str, str]], secrets: list[str]) -> list[dict[str, str]]:
@@ -410,10 +417,15 @@ def _scrub_rows(rows: list[dict[str, str]], secrets: list[str]) -> list[dict[str
 
 
 def _read_table_rows(
-    page: Page, table_loc: Locator, *, strict: bool = False
+    page: Page,
+    table_loc: Locator,
+    *,
+    strict: bool = False,
+    shows: Shows | None = None,
+    inputs: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Read a table with a single round trip."""
-    data = table_loc.evaluate(_TABLE_JS)
+    """Read a table with a single round trip, and what the page says about the version with it."""
+    data = table_loc.evaluate(_TABLE_JS, *([] if shows is None else [shows.at]))
     headers = [str(h).strip() for h in data["headers"]]
     named = [h for h in headers if h]
     if len(set(named)) != len(named):
@@ -427,6 +439,8 @@ def _read_table_rows(
             raise IncompleteError("a row has not as many cells as the header")
         else:
             rows_out.append({f"col_{i}": v for i, v in enumerate(cells)})
+    if shows is not None and (problem := shows.problem(inputs or {}, data["view"], rows_out)):
+        raise OtherVersionError(problem)
     return rows_out
 
 
@@ -661,7 +675,13 @@ def run(
         blocked_requests=refused,
         fast_path=fast_state,
         fast_path_fallback_reason=fast_reason,
+        version_from=_version_from(flow),
     )
+
+
+def _version_from(flow: FlowDefinition) -> str:
+    shows = [s.shows for s in flow.steps if s.shows is not None]
+    return "" if not shows else "column" if all(s.column for s in shows) else "page"
 
 
 def _collect_flow_outputs(
@@ -1138,7 +1158,9 @@ def _execute_step(
                 table, _ = _resolve_locator(page, step.target)
                 if table is None:
                     raise IncompleteError("the table is gone")
-                return _read_table_rows(page, table, strict=loaded.strict)
+                return _read_table_rows(
+                    page, table, strict=loaded.strict, shows=step.shows, inputs=inputs
+                )
 
             evidence = step.loaded_by.filled(inputs) if step.loaded_by is not None else None
             loaded = Loaded(traffic, evidence)
@@ -1205,6 +1227,8 @@ def _execute_step(
                 all_rows.extend(shown)
             if total is not None and total != len(all_rows):
                 raise IncompleteError(f"the page says {total} rows, {len(all_rows)} were read")
+            if step.shows is not None:
+                _rows()  # a page that names another version by now was not done loading
             step_output = _scrub_rows(all_rows, secrets)
 
         elif step.action == "download":

@@ -12,6 +12,8 @@ import jsonschema
 import yaml
 
 from web_pilot.load_proof import Evidence, from_data
+from web_pilot.shown_version import Shows
+from web_pilot.shown_version import from_data as shows_from_data
 
 # R1: default danger keywords (may be appended to, NEVER removed).
 DEFAULT_DANGER_KEYWORDS: tuple[str, ...] = (
@@ -110,7 +112,6 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
                                 "name": {"type": "string"},
                                 "value": {"type": "string"},
                                 "exact": {"type": "boolean"},
-                                "row": {"type": "string", "minLength": 1},
                             },
                         },
                     },
@@ -161,6 +162,19 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
                             },
                         },
                     },
+                    "shows": {
+                        "type": "object",
+                        "required": ["input"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "input": {"type": "string", "minLength": 1},
+                            "at": {"type": "string", "minLength": 1},
+                            "text": {"type": "string", "minLength": 1},
+                            "column": {"type": "string", "minLength": 1},
+                            "also": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "oneOf": [{"required": ["at", "text"]}, {"required": ["column"]}],
+                    },
                     "confirm": {"type": "string", "enum": ["human", "none"]},
                     "retries": {"type": "integer", "minimum": 0},
                     "timeout_ms": {"type": "integer", "minimum": 100},
@@ -192,8 +206,6 @@ class LocatorCandidate:
     name: str = ""
     value: str = ""
     exact: bool = False
-    #: Only inside the row (tr, li, role=row) that has this text.
-    row: str = ""
 
     def display_text(self) -> str:
         return " ".join(p for p in (self.name, self.value) if p).strip()
@@ -224,6 +236,7 @@ class FlowStep:
     next_target: tuple[LocatorCandidate, ...] = ()
     max_pages: int = 1
     loaded_by: Evidence | None = None
+    shows: Shows | None = None
     confirm: str = "none"
     retries: int = 0
     timeout_ms: int | None = None
@@ -304,9 +317,9 @@ def _validate_fast_path(level: str, steps: list[FlowStep]) -> None:
                     f"fast_path: step '{st.id}' must locate its target with CSS only",
                     step_id=st.id,
                 )
-            if st.next_target or st.loaded_by is not None:
+            if st.next_target or st.loaded_by is not None or st.shows is not None:
                 raise FlowValidationError(
-                    f"fast_path: step '{st.id}' paginates, which needs a browser", step_id=st.id
+                    f"fast_path: step '{st.id}' needs a browser", step_id=st.id
                 )
 
 
@@ -340,8 +353,6 @@ def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCan
     for item in raw:
         if not isinstance(item, dict) or "strategy" not in item:
             raise FlowValidationError(f"invalid locator entry in {field_name}", step_id=step_id)
-        if item.get("row") and item["strategy"] == "css":
-            raise FlowValidationError("a css locator cannot name a row", step_id=step_id)
         out.append(
             LocatorCandidate(
                 strategy=str(item["strategy"]),
@@ -349,7 +360,6 @@ def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCan
                 name=str(item.get("name", "")),
                 value=str(item.get("value", "")),
                 exact=bool(item.get("exact", False)),
-                row=str(item.get("row", "")),
             )
         )
     return tuple(out)
@@ -552,6 +562,18 @@ def validate_flow_data(data: Any) -> FlowDefinition:
                     f"loaded_by uses unknown inputs {sorted(unknown)}", step_id=sid
                 )
 
+        shows: Shows | None = None
+        if raw_step.get("shows") is not None:
+            shows = shows_from_data(raw_step["shows"])
+            if action != "read_table":
+                raise FlowValidationError("shows is for read_table only", step_id=sid)
+            if unknown := {shows.input, *shows.also} - set(inputs):
+                raise FlowValidationError(
+                    f"shows uses unknown inputs {sorted(unknown)}", step_id=sid
+                )
+            if shows.text and _VAR_REF_RE.findall(shows.text) != [f"input.{shows.input}"]:
+                raise FlowValidationError("shows.text must name its input once", step_id=sid)
+
         parsed_steps.append(
             FlowStep(
                 id=sid,
@@ -571,6 +593,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
                 next_target=n_target,
                 max_pages=int(raw_step.get("max_pages", 1)),
                 loaded_by=loaded_by,
+                shows=shows,
                 confirm=confirm,
                 retries=int(raw_step.get("retries", 0)),
                 timeout_ms=int(raw_step["timeout_ms"]) if raw_step.get("timeout_ms") else None,
@@ -671,6 +694,7 @@ def diff_flows(old_flow: FlowDefinition, new_flow: FlowDefinition) -> FlowDiff:
                     "next_target",
                     "max_pages",
                     "loaded_by",
+                    "shows",
                     "confirm",
                 )
                 if getattr(prev, fld) != getattr(s, fld)
