@@ -374,9 +374,10 @@ def _check_expect(page: Page, expect: StepExpect, timeout_ms: int) -> str | None
     return last_err or "expectation not satisfied"
 
 
-#: What a SharedWorker asks for belongs to no page: Playwright does not show it, so the readonly
-#: guard could not stop its POST.
-_BROWSER_ARGS = ("--disable-shared-workers",)
+#: Requests that a recording could not show: those of a SharedWorker belong to no page, and a
+#: background fetch is sent by the browser itself, past both gates of net_guard. In Chrome 128 it
+#: does not go through the proxy of its context either: only this argument stops it.
+_BROWSER_ARGS = ("--disable-shared-workers", "--disable-blink-features=BackgroundFetch")
 
 
 def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
@@ -591,7 +592,11 @@ def run(
         in_login_step = [False]
         if flow.level == "readonly":
             # S4 network-level readonly fallback (shared implementation, see net_guard).
-            install_readonly_guard(context, in_login_step)
+            try:
+                install_readonly_guard(context, in_login_step)
+            except BaseException:
+                close_gated(context)
+                raise
             if policy_for(context) is None:
                 close_gated(context)
                 raise RuntimeError("network guard is not installed on the run's context")

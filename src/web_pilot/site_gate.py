@@ -18,6 +18,10 @@ Allowed requests are passed on unchanged: directly, or through the machine's pro
 (``HTTP(S)_PROXY`` / ``NO_PROXY``, the Windows settings) as before. Loopback destinations always
 go direct, as the browser did on its own. The gate never follows a redirect itself: it relays
 the response and the browser comes back to the gate for the next hop.
+
+In a readonly flow the gate also refuses every write over plain http that the guard (net_guard) did
+not let the browser send, so that nothing the browser does by itself can slip out. What goes through
+a tunnel it cannot see.
 """
 
 from __future__ import annotations
@@ -37,7 +41,13 @@ from typing import Any
 
 from playwright.sync_api import BrowserContext
 
-from web_pilot.net_guard import BlockedRequest, record_target
+from web_pilot.net_guard import (
+    SAFE_METHODS,
+    BlockedRequest,
+    policy_for,
+    record_target,
+    release_guard,
+)
 
 SITE_BLOCKED = "SITE_BLOCKED"
 CONNECT_TIMEOUT = 30.0
@@ -224,6 +234,8 @@ class SiteGate:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         self._closed = False
+        self._live: set[socket.socket] = set()
+        self._context: weakref.ref[BrowserContext] | None = None
 
     @property
     def proxy(self) -> dict[str, str]:
@@ -252,9 +264,39 @@ class SiteGate:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        with self._lock:
+            self._closed = True
+            live = list(self._live)
+        for sock in live:  # tunnels too: nothing leaves any more, whatever the browser still holds
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         self._server.shutdown()
         self._server.server_close()
+
+    def track(self, sock: socket.socket) -> bool:
+        """Remember a connection to cut it at the end. False: this is the end."""
+        with self._lock:
+            if not self._closed:
+                self._live.add(sock)
+            return not self._closed
+
+    def untrack(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._live.discard(sock)
+
+    def guard(self, context: BrowserContext) -> None:
+        self._context = weakref.ref(context)
+
+    def unsent(self, method: str, url: str) -> bool:
+        """A write of a readonly flow that its guard did not let out; recorded there."""
+        context = self._context() if self._context is not None else None
+        policy = policy_for(context) if context is not None else None
+        if method in SAFE_METHODS or policy is None or policy.sent(method, url):
+            return False
+        policy.refuse(method, url, "write request that the browser was not allowed to send")
+        return True
 
     def __enter__(self) -> SiteGate:
         return self
@@ -278,6 +320,7 @@ def new_gated_context(browser: Any, allowed_sites: tuple[str, ...], **kwargs: An
         gate.close()
         raise
     _GATES[context] = gate
+    gate.guard(context)
     context.on("close", lambda _ctx: gate.close())
     return context
 
@@ -287,16 +330,20 @@ def gate_for(context: BrowserContext) -> SiteGate | None:
 
 
 def close_gated(context: Any) -> None:
-    """Close `context`, then its gate, in this order. The gate is closed even when closing the
-    context fails (a browser that died under the run): never left to the context's close event."""
+    """Cut the network of `context` (its gate), close it, then let go of the browser.
+
+    In this order: a page may send something when it is closed, and a browser sends what the guard
+    still holds when the guard goes. The guard goes even when closing the context fails (a browser
+    that died under the run)."""
     gate = _GATES.get(context)
+    if gate is not None:
+        gate.close()
     try:
         context.close()
     except Exception:
         pass
     finally:
-        if gate is not None:
-            gate.close()
+        release_guard(context)
 
 
 MAX_LINE = 65536
@@ -343,9 +390,20 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
+        def handle(self) -> None:
+            if gate.track(self.connection):
+                try:
+                    super().handle()
+                except OSError:
+                    pass  # cut by the browser or by close()
+                finally:
+                    gate.untrack(self.connection)
+
         def _deny(self, method: str, target: str) -> None:
             gate.refuse(method, target)
-            body = b"blocked by web-pilot: site outside the allowlist"
+            self._forbid(b"blocked by web-pilot: site outside the allowlist")
+
+        def _forbid(self, body: bytes) -> None:
             self.send_response(403, "Forbidden")
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -377,14 +435,16 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
             except OSError:
                 self._bad_gateway()
                 return
-            self.send_response(200, "Connection Established")
-            self.end_headers()
             self.close_connection = True
             try:
-                _pipe(self.connection, upstream)
+                if gate.track(upstream):
+                    self.send_response(200, "Connection Established")
+                    self.end_headers()
+                    _pipe(self.connection, upstream)
             except OSError:
                 pass
             finally:
+                gate.untrack(upstream)
                 upstream.close()
 
         def _open_tunnel(self, host: str, port: int) -> socket.socket:
@@ -422,6 +482,9 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
             if not gate.allows(url):
                 self._deny(method, record_target(url))
                 return
+            if gate.unsent(method, url):
+                self._forbid(b"blocked by web-pilot: not a confirmed request")
+                return
             try:
                 framing = _request_framing(self.headers)
             except _BadRequest:
@@ -440,6 +503,8 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
                 self._bad_gateway()
                 return
             try:
+                if not gate.track(upstream):
+                    return
                 # hop-by-hop: the fixed set plus every header the client names in Connection
                 named = {
                     v.strip().lower()
@@ -475,6 +540,7 @@ def _make_handler(gate: SiteGate) -> type[BaseHTTPRequestHandler]:
             except OSError:
                 pass
             finally:
+                gate.untrack(upstream)
                 upstream.close()
 
         def _bad_request(self) -> None:

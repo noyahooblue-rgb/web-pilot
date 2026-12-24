@@ -83,6 +83,12 @@ _MAY_CHOOSE = re.compile(
 )
 #: Names of secrets as they are written in a body, besides those of a box on a page.
 _SECRET_IN_BODY = re.compile(rf"{SECRET_FIELD}|(?<!by)pass$|cookie|saml", re.ASCII | re.IGNORECASE)
+#: The number, state or kind of a ticket or a signature is no secret, nor is whether one passed.
+_ABOUT_IT = re.compile(
+    r"(ticket|sign|auth)[_-]?(no|id|status|state|time|date|type|name)$",
+    re.ASCII | re.IGNORECASE,
+)
+_YES_NO = frozenset({"0", "1", "y", "n", "yes", "no", "true", "false"})
 _CHANGING_ZH = re.compile(
     r"(?<![已待未])(删除|新增|修改|提交|发布|审批|取消|保存|作废)(?![中人时])"
 )
@@ -214,6 +220,18 @@ def _float(text: str) -> float:
     return value
 
 
+def unusual(headers: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
+    """The headers that say something about what is asked for, sorted."""
+    names = {str(k).lower(): str(v) for k, v in headers.items()}
+    return tuple(
+        sorted(
+            (k, v)
+            for k, v in names.items()
+            if k not in _COMMON_HEADERS and not k.startswith("sec-")
+        )
+    )
+
+
 def read_request(url: str, headers: Mapping[str, str], body: bytes | None) -> QueryPost:
     """The request as it is, nothing replaced."""
     parts = urlsplit(url)
@@ -230,13 +248,7 @@ def read_request(url: str, headers: Mapping[str, str], body: bytes | None) -> Qu
     plain = QueryPost(
         f"{parts.scheme}://{parts.netloc}{parts.path or '/'}",
         query,
-        tuple(
-            sorted(
-                (k, v)
-                for k, v in names.items()
-                if k not in _COMMON_HEADERS and not k.startswith("sec-")
-            )
-        ),
+        unusual(headers),
         content_type,
     )
     if not body:
@@ -351,6 +363,12 @@ def _private(place: Place, value: Any) -> bool:
     names = list(place[1:])
     text = _INPUT_RE.sub(" ", str(value))
     if place[0] != "header":
+        yes_no = text.lower() in _YES_NO
+        names = [
+            name
+            for name in names
+            if not _ABOUT_IT.search(name) and not (yes_no and re.search(r"(?i)pass$", name))
+        ]
         names += re.findall(r"([\w-]+)\s*[=:]", text)  # "user=a&password=b" within one value
         if any(map(_SECRET_IN_BODY.search, names)):
             return True

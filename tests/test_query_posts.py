@@ -196,6 +196,10 @@ def test_what_a_recording_keeps() -> None:
         ({"captcha": "x7"}, None),
         ({"in": [{"sk": 7}]}, None),
         ({"text": "user=a&password=b"}, None),
+        ({"tokenId": "x"}, None),
+        ({"tokenType": "x"}, None),
+        ({"captchaId": "x"}, None),
+        ({"userPass": "y1"}, None),
         ({}, {"X-HTTP-Method": "DELETE"}),
         ({}, {"X-Method-Override": "DELETE"}),
         ({}, {"X-Auth-Action": "FAKE9Xy2Zp8Qw4Mn7Vb3"}),
@@ -248,7 +252,10 @@ def test_words_that_only_remind(body: dict[str, Any], word: str) -> None:
 
 
 def test_ordinary_fields_can_be_confirmed() -> None:
-    body = {"createUser": "", "moduleCode": "pay", "orderBy": "updateTime", "state": "已提交"}
+    body: dict[str, Any] = {"createUser": "", "moduleCode": "pay", "orderBy": "updateTime"}
+    body |= {"state": "已提交"}
+    body |= {"isPass": 1, "auditPass": "Y", "ticketNo": 1, "signTime": "", "authStatus": "ok"}
+    body |= {"signStatus": 1}
     found = candidate(raw(body | {"batch": "1", "type": "1"}), {"batch": "1"})
     assert found.entry.body == body | {"batch": "1", "type": "1"}
     assert reminder(found.entry) == "create"  # looked at by the person; it decides nothing
@@ -482,7 +489,11 @@ def test_what_reaches_the_server(
     assert got == arrives
     refused = [b.reason for b in result.blocked_requests]
     if arrives == [REDIR]:
-        assert refused == ["a confirmed query was redirected"]
+        # With keepalive and a page route, Chromium 159 leaves the next hop hanging (128 does not):
+        # it is never sent, so there is nothing to refuse.
+        assert refused == ["a confirmed query was redirected"] or (
+            "keepalive" in script and refused == []
+        )
     else:
         assert bool(refused) is not bool(arrives), refused
 
