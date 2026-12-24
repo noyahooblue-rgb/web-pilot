@@ -187,7 +187,7 @@ CASES: dict[str, tuple[str, str, list[dict[str, Any]]]] = {
         OLD,
         "$('n').disabled = true; $('e').hidden = true; $('q').onclick = () =>"
         " { fetch('/data?p=0&f=1'); setTimeout(() => { $('e').hidden = false; }, 700); };",
-        [*QUERY, READ],
+        [QUERY[0], step("shown", "wait_for", "#e"), QUERY[1], READ],
     ),
     "a blocked query, then another click": (
         OLD,
