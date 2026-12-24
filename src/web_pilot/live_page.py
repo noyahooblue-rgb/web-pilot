@@ -232,24 +232,24 @@ class Loaded:
         if not self.strict:
             return len(log) > since
         before = {identity(s.request.url) for s in log[:since]}
+        # A list that came with the document itself has no address of its own yet.
+        in_document = all(a.type == "text/html" for a in self._answers)
 
         def another(sent: Sent) -> bool:
             url = sent.request.url
             if identity(url) in before or any(is_for(a, url) for a in self._answers):
                 return False
             return (
-                not self._answers
+                in_document
                 or sent.request.is_navigation_request()
                 or any(same_address(a, url) for a in self._answers)
             )
 
         return any(map(another, log[since:]))
 
-    def repeated(self, since: int) -> bool:
-        """Whether the page asked again for what it had asked for before."""
-        log = self._traffic.log
-        before = {identity(s.request.url) for s in log[:since]}
-        return any(identity(s.request.url) in before for s in log[since:])
+    def answered(self, since: float) -> bool:
+        """Whether anything at all was answered since that moment."""
+        return any(s.done_at >= since for s in self._traffic.document())
 
     def _broken(self) -> list[str]:
         # An address that never answered while recording (a counter, a picture of the day) says
@@ -319,8 +319,8 @@ def rows_after_click(
 ) -> Rows | None:
     """The rows of the next page; None when the button did nothing, which is how some pagers end."""
     started = len(traffic.log)
-    click()
     clicked = time.monotonic()
+    click()
     deadline = clicked + limit
     traffic.touch()
     while True:
@@ -340,8 +340,8 @@ def rows_after_click(
         waited = now - clicked >= min(PAGER_SECONDS, limit)
         if waited and rows and not asked and loaded.strict and total is None:
             raise IncompleteError("the next page was not asked for, and no total tells the end")
-        # A running state was asked for meanwhile, so nobody knows what changed the rows.
-        unsure = loaded.strict and not asked and loaded.repeated(started)
+        # Something else was answered meanwhile, so nobody knows what changed the rows.
+        unsure = loaded.strict and not asked and loaded.answered(clicked)
         if rows and rows != before and (waited or (asked and not loaded.strict)) and not unsure:
             return rows
         if waited and rows == before and not asked:

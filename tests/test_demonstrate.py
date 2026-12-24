@@ -516,13 +516,20 @@ def test_a_later_reload_must_answer_too(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("total", "slow"), [("", 2000), ("<p>共 3 条</p>", 2200)])
-def test_polling_is_not_taken_for_the_next_page(total: str, slow: int, tmp_path: Path) -> None:
-    html = """<button id="n">下一页</button><script>let k = 0, c = 0;
+@pytest.mark.parametrize("every", [700, 1300])
+def test_polling_is_not_taken_for_the_next_page(
+    every: int, total: str, slow: int, tmp_path: Path
+) -> None:
+    html = (
+        """<button id="n">下一页</button><script>let k = 0, c = 0;
 const draw = () => show([`p${k} ${c}`]);
-get('/api/list?page=0', draw); setInterval(() => get('/api/state', () => { c++; draw(); }), 700);
+get('/api/list?page=0', draw); setInterval(() => get('/api/state', () => { c++; draw(); }), EVERY);
 const next = () => { k++; n.disabled = k == LAST; draw(); };
 n.onclick = () => setTimeout(() => get('/api/list?page=' + (k + 1), next), SLOW);
-</script>""".replace("SLOW", str(slow)).replace("LAST", "2" if total else "1")
+</script>""".replace("SLOW", str(slow))
+        .replace("EVERY", str(every))
+        .replace("LAST", "2" if total else "1")
+    )
     result = record_and_replay(total + html, lambda _: None, tmp_path, paged=True)[1]
     pages = [r["A"][:2] for r in result.outputs.get("rows", [])]
     if total:
