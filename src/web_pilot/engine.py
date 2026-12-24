@@ -226,8 +226,12 @@ def _resolve_value(
     return _VAR_TOKEN_RE.sub(_repl, template), used_cred
 
 
-def _build_locator(page: Page, cand: LocatorCandidate) -> Locator:
+def _build_locator(root: Page, cand: LocatorCandidate) -> Locator:
     st = cand.strategy
+    page: Page | Locator = root
+    if cand.row:
+        whole = re.compile(rf"(?<![A-Za-z0-9]){re.escape(cand.row)}(?![A-Za-z0-9])")
+        page = root.locator("tr, li, [role=row]").filter(has_text=whole)
     if st == "role":
         if cand.name:
             return page.get_by_role(cand.role, name=cand.name, exact=cand.exact)  # type: ignore[arg-type]
@@ -252,7 +256,9 @@ def _fill_in(
         return _INPUT_REF_RE.sub(lambda m: str(inputs.get(m.group(1), m.group(0))), raw)
 
     return tuple(
-        c if c.strategy == "css" else replace(c, name=text(c.name), value=text(c.value))
+        c
+        if c.strategy == "css"
+        else replace(c, name=text(c.name), value=text(c.value), row=text(c.row))
         for c in candidates
     )
 

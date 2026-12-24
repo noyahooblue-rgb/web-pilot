@@ -231,6 +231,8 @@ def _candidates_to_dicts(cands: tuple[LocatorCandidate, ...]) -> list[dict[str, 
             d["value"] = c.value
         if c.exact:
             d["exact"] = True
+        if c.row:
+            d["row"] = c.row
         out.append(d)
     return out
 

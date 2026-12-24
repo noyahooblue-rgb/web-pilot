@@ -381,8 +381,11 @@ def record_and_replay(
             data = self.path.startswith("/api")
             body, code = (LIST + html).encode(), 200
             if data:
+                if "slow" in self.path:
+                    time.sleep(1.5)
                 query = parse_qs(urlsplit(self.path).query)
-                body = json.dumps([f"NEW{query.get('v', [''])[0]}"]).encode()
+                found = orders(query.get("id", [""])[0], replaying.is_set())
+                body = json.dumps(found or [f"NEW{query.get('v', [''])[0]}"]).encode()
                 code = 500 if replaying.is_set() and broken(self.path) else 200
             self.send_response(code)
             kind = "application/json" if data else "text/html; charset=utf-8"
@@ -399,6 +402,9 @@ def record_and_replay(
         page.wait_for_timeout(600)
         press_bar(page, "到了，选表格")
         page.locator("#t td").first.click()
+        if page.get_by_text("网页还在加载").is_visible():
+            page.wait_for_timeout(1500)
+            page.locator("#t td").first.click()
         if paged:
             page.locator("#n").click()
         else:
@@ -425,6 +431,13 @@ def record_and_replay(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def orders(asked: str, later: bool) -> list[str]:
+    """The numbers of a website's orders say nothing about the version."""
+    if asked == "all":
+        return ["DEMO_B46", "DEMO_B45"] if later else ["DEMO_B44"]
+    return [f"rows of DEMO_B{asked[-2:]}"] if asked else []
 
 
 def ask(page: Page) -> None:
@@ -465,6 +478,76 @@ def test_any_part_of_the_list_that_fails_is_noticed(
     assert good.status == "passed", good.error
     bad = record_and_replay(html, act, tmp_path / "bad", paged=paged, broken=lambda p: broken in p)
     assert (bad[1].status, bad[1].reason) == ("failed", ReasonCode.INCOMPLETE), bad[1].outputs
+
+
+def beside(row: str, box: str = "") -> str:
+    """A list of versions, each with a button that is called the same."""
+    button = "<button onclick=\"get('/api/rows?id=90${v.slice(-2)}', show)\">查看</button>"
+    cells = row % ("${v}", button)
+    return f"""{box}<div id="o"></div><script>
+get('/api/orders?id=all', vs => o.innerHTML = vs.map(v => `{cells}`).join(''))</script>"""
+
+
+def look(page: Page) -> None:
+    if page.locator("#v").count():
+        page.locator("#v").click()
+        page.keyboard.type("DEMO_B44")
+    page.get_by_role("button", name="查看").click()
+
+
+TABLE_ROW = "<table><tbody><tr><td>%s</td><td>%s</td></tr></tbody></table>"
+CARD = "<div class=card><span>%s</span>%s</div>"
+NOW, THEN = {"version": "DEMO_B44"}, {"version": "DEMO_B45"}
+
+
+def test_a_button_is_found_in_the_row_of_the_version(tmp_path: Path) -> None:
+    html = beside(TABLE_ROW)
+    result = record_and_replay(html, look, tmp_path / "a", inputs=NOW, later=THEN)[1]
+    assert result.status == "passed", result.error
+    assert result.outputs["rows"] == [{"A": "rows of DEMO_B45"}]
+    gone = record_and_replay(html, look, tmp_path / "b", inputs=NOW, later={"version": "DEMO_B4"})
+    assert (gone[1].status, gone[1].reason) == ("failed", ReasonCode.PAGE_CHANGED)
+
+
+def test_a_button_on_a_card_is_never_guessed(tmp_path: Path) -> None:
+    with pytest.raises(DemonstrationError, match="没有用到这张单"):
+        record_and_replay(beside(CARD), look, tmp_path, inputs=NOW)
+    # Found by its name while there is one card, but two cards are no reason to take the first.
+    html = beside(CARD, "<input id=v>")
+    result = record_and_replay(html, look, tmp_path, inputs=NOW, later=THEN)[1]
+    assert (result.status, result.reason) == ("failed", ReasonCode.PAGE_CHANGED)
+
+
+def test_the_table_cannot_be_picked_while_it_loads(tmp_path: Path) -> None:
+    html = BUTTON % "get('/api/list', show); get('/api/slow')"
+    demo, result, _ = record_and_replay(html, ask, tmp_path, broken=lambda p: "slow" in p)
+    assert any("slow" in a["url"] for a in demo.flow["steps"][-1]["loaded_by"]["answers"])
+    assert (result.status, result.reason) == ("failed", ReasonCode.INCOMPLETE)
+
+
+def test_a_later_reload_must_answer_too(tmp_path: Path) -> None:
+    html = """<script>get('/api/list', show); get('/api/list', show)</script>
+<script>const again = () => { show(['STALE']); setTimeout(() => get('/api/list', show), 900); };
+</script><button id="q" onclick="again()">查</button>"""
+
+    def person(page: Page) -> None:
+        ask(page)
+        page.wait_for_timeout(1000)
+
+    result = record_and_replay(html, person, tmp_path)[1]
+    assert result.outputs["rows"] == [{"A": "NEW"}], result.error
+
+
+def test_polling_is_not_taken_for_the_next_page(tmp_path: Path) -> None:
+    html = """<button id="n">下一页</button><script>let k = 0, c = 0;
+const draw = () => show([`p${k} ${c}`]);
+get('/api/list?page=0', draw); setInterval(() => get('/api/state', () => { c++; draw(); }), 700);
+const second = () => { k = 1; n.disabled = true; draw(); };
+n.onclick = () => setTimeout(() => get('/api/list?page=1', second), 2000);
+</script>"""
+    result = record_and_replay(html, lambda _: None, tmp_path, paged=True)[1]
+    pages = [r["A"][:2] for r in result.outputs.get("rows", [])]
+    assert pages == ["p0", "p1"] or result.reason == ReasonCode.INCOMPLETE, pages
 
 
 SELECT = """<select id="q" onchange="get('/api/list?v=' + this.value, show)">
@@ -527,6 +610,26 @@ def test_secrets_of_the_page_are_not_kept_and_the_rest_is_shown(tmp_path: Path) 
     assert result.status == "passed", result.error
     assert SECRET not in yaml.safe_dump(demo.flow) and SECRET not in bar
     assert "起始网址" in bar and "access_token={any}&dept=demo" in bar
+
+
+def test_what_changes_and_what_stays_are_shown_apart(tmp_path: Path) -> None:
+    html = "<input id=v>" + SELECT % "<option value=7>批次二</option>"
+
+    def person(page: Page) -> None:
+        page.locator("#v").click()
+        page.keyboard.type("DEMO_B44")
+        choose(page)
+
+    bar = record_and_replay(html, person, tmp_path, inputs=NOW)[2]
+    varying, fixed = bar.split("【每张单都一样】")
+    assert "DEMO_B44" in varying and "批次二（7）" in fixed and "DEMO_B44" not in fixed
+
+
+def test_a_session_in_the_path_is_not_in_the_error(tmp_path: Path) -> None:
+    html = BUTTON % f"get('/api/list;jsessionid={SECRET}', show)"
+    demo, result, bar = record_and_replay(html, ask, tmp_path, broken=lambda p: "list" in p)
+    assert result.reason == ReasonCode.INCOMPLETE and "/api/list" in result.error
+    assert SECRET not in result.error + bar + yaml.safe_dump(demo.flow)
 
 
 def test_searches_while_typing_and_polling_do_not_void_the_proof(tmp_path: Path) -> None:

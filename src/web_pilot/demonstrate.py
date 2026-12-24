@@ -26,7 +26,7 @@ from web_pilot.credentials import EncryptedStorageStateVault
 from web_pilot.demonstrate_js import WATCH_JS
 from web_pilot.engine import RunResult, _launch_chromium, run
 from web_pilot.flow import validate_flow_data
-from web_pilot.live_page import Sent, Traffic
+from web_pilot.live_page import Sent, Traffic, shown_address
 from web_pilot.load_proof import (
     Answer,
     describe,
@@ -75,10 +75,14 @@ class _Session:
     #: Called once the person has shown everything: what the flow will contain, line by line.
     review: Callable[[], list[str]] = list
     written: list[str] = field(default_factory=list)
+    loading: Callable[[], bool] = bool
 
     def handle(self, event: dict[str, Any]) -> dict[str, Any]:
         """One event of the page; the answer is what the page's bar shows next."""
         before = self.mode
+        if event.get("kind") == "table" and self.loading():
+            note = "网页还在加载，请等它显示完，再点一次表格里的任意一行"
+            return {"mode": self.mode, "written": [], "note": note}
         self._take(event)
         if self.mode == "check" and before != "check":
             try:
@@ -200,7 +204,7 @@ def demonstrate(
         if parts.scheme in ("http", "https") and parts.hostname:
             hosts[parts.hostname] = None
             if request.method.upper() not in SAFE_METHODS:
-                writes[f"{request.method.upper()} {record_target(request.url)}"] = None
+                writes[f"{request.method.upper()} {shown_address(request.url)}"] = None
 
     def popped_up(_page: Page) -> None:
         session.handle({"kind": "popup"})
@@ -220,10 +224,10 @@ def demonstrate(
                 sent = list(zip(after, traffic.log, strict=False))
                 sent = sent[len(traffic.log) - len(traffic.document()) :]
                 answers = _answers(session, sent, inputs)
-                typed = [f"{a['label']}：{a['value']}" for a in session.actions if "value" in a]
-                return [f"起始网址：{url}", *typed, *(f"请求：{a.shown()}" for a in answers)]
+                return _written(url, session, answers, inputs)
 
             session.review = review
+            session.loading = traffic.loading
             page.on("request", note)
             context.on("request", requested)
             context.on("page", popped_up)
@@ -250,12 +254,37 @@ def demonstrate(
         validate_flow_data(flow)
     except ValueError as exc:
         raise DemonstrationError(f"录下来的步骤不能用：{exc}") from exc
+    ways = [[s.get("url"), s.get("value"), s.get("target")] for s in flow["steps"]]
+    if any(inputs.values()) and "{input." not in json.dumps(ways):
+        raise DemonstrationError(
+            "这次录制没有用到这张单的任何值（如版本号），换一张单读到的还是同样的内容。"
+            "请从搜索版本号开始重新录"
+        )
     return Demonstration(
         flow=flow,
         headers=[str(h) for h in session.table["headers"]],
         seen=[dict(r) for r in session.table["rows"]],
         writes=list(writes),
     )
+
+
+def _written(
+    url: str, session: _Session, answers: list[Answer], inputs: dict[str, str]
+) -> list[str]:
+    """What the flow will contain, for the person to look over: no secret, nothing of this order."""
+    lines = [("起始网址", url)]
+    for action in session.actions:
+        value = str(action.get("choice") or action.get("value") or "")
+        if action["kind"] in ("fill", "select"):
+            if "choice" in action and action["value"] != value:
+                value += f"（{action['value']}）"
+            lines.append((str(action["label"]), value))
+    shown = [f"{name}：{value}" for name, value in lines]
+    varying = [s for s in shown if templated(s, inputs) != s]
+    requests = [f"请求：{a.shown()}" for a in answers]
+    varying += [r for r in requests if "{input." in r]
+    fixed = [s for s in [*shown, *requests] if s not in varying]
+    return ["【随单变化】", *(varying or ["无"]), "【每张单都一样】", *(fixed or ["无"])]
 
 
 def _answers(
@@ -274,15 +303,16 @@ def _answers(
     # An action that was replaced by its repetition will not be done again.
     lasting = {split(s.request.url)[0] for no, s in good if no in numbers}
     good = [(no, s) for no, s in good if no in numbers or split(s.request.url)[0] not in lasting]
-    # The same request twice after one action is a page that keeps asking: once is enough then.
+    # The same request twice after one action is a page that keeps asking. Once is enough then, but
+    # after the last action: an earlier answer may be older than what that action changed.
     times = Counter((no, identity(s.request.url)) for no, s in good)
     polled = {same for (_, same), n in times.items() if n > 1}
-    answers, seen = [], set()
-    for no, s in good:
+    last = {identity(s.request.url): i for i, (_, s) in enumerate(good)}
+    answers = []
+    for i, (no, s) in enumerate(good):
         same = identity(s.request.url)
-        if same in polled and same in seen:
+        if same in polled and i != last[same]:
             continue
-        seen.add(same)
         step = max(i for i, number in enumerate(numbers) if number <= no)
         after = f"s{step}" if step else "open"
         answers.append(describe(after, s.request.url, s.type, inputs))
@@ -330,7 +360,10 @@ def _value(action: dict[str, Any], inputs: dict[str, str]) -> str:
 _PLACE_RE = re.compile(r":nth-child\(\d+\)")
 
 
-def _target(raw: list[dict[str, Any]], inputs: dict[str, str]) -> list[dict[str, Any]]:
+def _target(
+    raw: list[dict[str, Any]], inputs: dict[str, str], row: str = ""
+) -> list[dict[str, Any]]:
+    """``row`` is the text of the row that the element is in, if any."""
     target = []
     for cand in raw:
         new = dict(cand)
@@ -347,8 +380,25 @@ def _target(raw: list[dict[str, Any]], inputs: dict[str, str]) -> list[dict[str,
     # An element named after this order must be found by that name: its place in the page would
     # be another order's next time.
     if not target:
-        raise DemonstrationError("有一步点的位置只能靠这张单的编号找到，换一张单会找错，不能录")
-    return varying or target
+        raise DemonstrationError(
+            "有一步点的东西只能按它在网页上的位置，或按这张单的编号找到，换一张单会点错，不能录。"
+            "请改点写着版本号的链接，或照常手工填写"
+        )
+    if varying:
+        return varying
+    # "查看" beside a version: look for it in the row of that version only.
+    around = templated(row, inputs)
+    mine = [key for key in inputs if f"{{input.{key}}}" in around]
+    if not mine:
+        return target
+    name = max(mine, key=lambda key: len(inputs[key]))
+    beside = [c | {"row": f"{{input.{name}}}"} for c in target if c["strategy"] != "css"]
+    if not beside:
+        raise DemonstrationError(
+            "有一步点的东西没有文字，旁边写着这张单的值，换一张单会点错，不能录。"
+            "请改点写着版本号的链接，或照常手工填写"
+        )
+    return beside
 
 
 def build_flow(
@@ -371,7 +421,7 @@ def build_flow(
             "id": f"s{no}",
             "intent": f"{verbs[kind]} {what}".strip(),
             "action": kind,
-            "target": _target(action["target"], inputs),
+            "target": _target(action["target"], inputs, str(action.get("row", ""))),
         }
         if what != str(action.get("label", "")) and "{input." not in json.dumps(step["target"]):
             raise DemonstrationError(
@@ -426,7 +476,8 @@ def verify(
     )
     if result.status != "passed":
         # Method and address only: a query string or a body may hold a secret.
-        writes = "、".join(sorted({f"{b.method} {b.target}" for b in result.blocked_requests}))
+        blocked = {f"{b.method} {shown_address(b.target)}" for b in result.blocked_requests}
+        writes = "、".join(sorted(blocked))
         hint = f"。拦下了这些请求：{writes}" if writes else ""
         raise DemonstrationError(
             f"照录下来的步骤重做一遍，停在 {result.failed_step_id}：{result.error}{hint}"

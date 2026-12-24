@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from playwright.sync_api import Frame, Locator, Page, Request, Response
@@ -24,6 +25,8 @@ from web_pilot.net_guard import SAFE_METHODS, record_target
 #: No request in flight and none started for this long: the page has loaded what it wanted to.
 QUIET_SECONDS = 0.5
 _POLL_MS = 50
+#: A request that is open for longer is one of those that wait for news.
+OPEN_SECONDS = 20.0
 #: How long a pager may wait before it asks for the next page.
 PAGER_SECONDS = 1.5
 #: Kinds of request that stay open for as long as the page does, or that say nothing about a list.
@@ -44,6 +47,11 @@ class IncompleteError(RuntimeError):
     """Rows are, or may be, missing."""
 
 
+def shown_address(url: str) -> str:
+    """For messages: no query string, and no ";jsessionid=..." in the path."""
+    return re.sub(r";[^/]*", "", record_target(url))
+
+
 @dataclass
 class Sent:
     """One request for data and what became of it."""
@@ -53,6 +61,7 @@ class Sent:
     type: str = ""
     status: int = 0
     done_at: float = 0.0
+    sent_at: float = field(default_factory=time.monotonic)
 
     @property
     def write(self) -> bool:
@@ -60,7 +69,7 @@ class Sent:
 
     def address(self) -> str:
         """For messages: neither query string nor body, they may hold secrets."""
-        return f"{self.request.method} {record_target(self.request.url)}"
+        return f"{self.request.method} {shown_address(self.request.url)}"
 
     def key(self) -> str:
         body = hashlib.sha256(self.request.post_data_buffer or b"").hexdigest()
@@ -158,6 +167,11 @@ class Traffic:
                 bad.pop(sent.key(), None)
         return list(bad.values())
 
+    def loading(self) -> bool:
+        """Whether data is on its way. What takes this long is a line kept open, not a list."""
+        now = time.monotonic()
+        return any(s.state == "open" and now - s.sent_at < OPEN_SECONDS for s in self.document())
+
     def quiet(self) -> bool:
         return not self._open and time.monotonic() - self._last >= QUIET_SECONDS
 
@@ -203,6 +217,29 @@ class Loaded:
             )
 
         return unmatched(self._answers, len(log), fits)
+
+    def asked(self, since: int) -> bool:
+        """Whether the page asked for another part of the list since then.
+
+        A request that was made before, or while recording the first page, is a page that keeps a
+        running state up to date.
+        """
+        log = self._traffic.log
+        if not self.strict:
+            return len(log) > since
+        before = {identity(s.request.url) for s in log[:since]}
+
+        def another(sent: Sent) -> bool:
+            url = sent.request.url
+            if identity(url) in before or any(is_for(a, url) for a in self._answers):
+                return False
+            return (
+                not self._answers
+                or sent.request.is_navigation_request()
+                or any(same_address(a, url) for a in self._answers)
+            )
+
+        return any(map(another, log[since:]))
 
     def _broken(self) -> list[str]:
         # An address that never answered while recording (a counter, a picture of the day) says
@@ -273,10 +310,12 @@ def rows_after_click(
     deadline = clicked + limit
     traffic.touch()
     while True:
+        asked = loaded.asked(started)
         loaded.settle(deadline, all_answers=False)
         rows = read()
+        if not asked and loaded.asked(started):
+            continue  # just now: these rows are older than the answer
         now = time.monotonic()
-        asked = len(traffic.log) > started
         # Rows also change by themselves, e.g. a running state. So a pager gets its time to ask.
         waited = now - clicked >= min(PAGER_SECONDS, limit)
         if waited and rows and not asked and loaded.strict and total is None:

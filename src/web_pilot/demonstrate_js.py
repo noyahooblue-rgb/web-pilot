@@ -14,7 +14,11 @@ WATCH_JS = r"""
   let host = null;
   const sent = new WeakMap(); // field -> value already sent
 
-  const send = async event => { ({ mode, written } = await window.__wpEvent(event)); draw(); };
+  const send = async event => {
+    const now = await window.__wpEvent(event);
+    ({ mode, written } = now);
+    draw(now.note);
+  };
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
   const shown = el => {
     const r = el.getBoundingClientRect();
@@ -61,7 +65,21 @@ WATCH_JS = r"""
     return clean(copy.textContent);
   }
 
+  // Elements that are called the same, as a person sees them.
+  const named = (within, label) => [...within.querySelectorAll(ACTS)].filter(e =>
+    clean(e.getAttribute('aria-label') || (e.tagName === 'INPUT' ? e.value : e.innerText)) === label);
+
+  // One of several cards with the same button: the place of the card says nothing.
+  function inCard(el, label) {
+    for (let e = el.parentElement; e && e !== document.body; e = e.parentElement)
+      for (const other of e.parentElement?.children || [])
+        if (other !== e && other.tagName === e.tagName && other.className === e.className
+          && named(other, label).length) return true;
+    return false;
+  }
+
   function describe(el) {
+    const row = el.closest('tr, li, [role=row]');
     const target = [], tag = el.tagName.toLowerCase();
     const testId = el.getAttribute('data-testid');
     if (testId) target.push({ strategy: 'test_id', value: testId });
@@ -78,9 +96,12 @@ WATCH_JS = r"""
       }
     }
     target.push(...attributes(el));
-    // Inside a list the place says nothing: other rows will be there next time.
-    if (!el.closest('tr')) target.push({ strategy: 'css', value: path(el) });
-    return { target, label: clean(label) };
+    // Inside a list the place says nothing: other rows will be there next time. And what has a
+    // name of its own is found by it, or not at all: its place may be another one's by then.
+    const name = clean(label), byName = target.some(t => t.strategy === 'role' || t.strategy === 'text');
+    if (!row && !(byName && (named(document, name).length <= 1 || inCard(el, name))))
+      target.push({ strategy: 'css', value: path(el) });
+    return { target, label: name, row: row ? clean(row.innerText).slice(0, 2000) : '' };
   }
 
   // ---- what the person does ----------------------------------------------------------------

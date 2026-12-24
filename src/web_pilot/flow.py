@@ -110,6 +110,7 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
                                 "name": {"type": "string"},
                                 "value": {"type": "string"},
                                 "exact": {"type": "boolean"},
+                                "row": {"type": "string", "minLength": 1},
                             },
                         },
                     },
@@ -191,6 +192,8 @@ class LocatorCandidate:
     name: str = ""
     value: str = ""
     exact: bool = False
+    #: Only inside the row (tr, li, role=row) that has this text.
+    row: str = ""
 
     def display_text(self) -> str:
         return " ".join(p for p in (self.name, self.value) if p).strip()
@@ -337,6 +340,8 @@ def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCan
     for item in raw:
         if not isinstance(item, dict) or "strategy" not in item:
             raise FlowValidationError(f"invalid locator entry in {field_name}", step_id=step_id)
+        if item.get("row") and item["strategy"] == "css":
+            raise FlowValidationError("a css locator cannot name a row", step_id=step_id)
         out.append(
             LocatorCandidate(
                 strategy=str(item["strategy"]),
@@ -344,6 +349,7 @@ def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCan
                 name=str(item.get("name", "")),
                 value=str(item.get("value", "")),
                 exact=bool(item.get("exact", False)),
+                row=str(item.get("row", "")),
             )
         )
     return tuple(out)
