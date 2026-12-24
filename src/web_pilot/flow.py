@@ -11,6 +11,10 @@ from typing import Any
 import jsonschema
 import yaml
 
+from web_pilot.load_proof import Evidence, from_data
+from web_pilot.shown_version import Shows
+from web_pilot.shown_version import from_data as shows_from_data
+
 # R1: default danger keywords (may be appended to, NEVER removed).
 DEFAULT_DANGER_KEYWORDS: tuple[str, ...] = (
     "提交",
@@ -129,6 +133,49 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
                     },
                     "next": {"type": "array"},
                     "max_pages": {"type": "integer", "minimum": 1},
+                    "loaded_by": {
+                        "type": "object",
+                        "required": ["answers"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "answers": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["after", "url", "query", "type"],
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "after": {"type": "string", "minLength": 1},
+                                        "url": {"type": "string", "minLength": 1},
+                                        "query": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "minItems": 2,
+                                                "maxItems": 2,
+                                            },
+                                        },
+                                        "type": {"type": "string"},
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    "shows": {
+                        "type": "object",
+                        "required": ["input"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "input": {"type": "string", "minLength": 1},
+                            "at": {"type": "string", "minLength": 1},
+                            "text": {"type": "string", "minLength": 1},
+                            "column": {"type": "string", "minLength": 1},
+                            "also": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "oneOf": [{"required": ["at", "text"]}, {"required": ["column"]}],
+                    },
+                    "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                     "confirm": {"type": "string", "enum": ["human", "none"]},
                     "retries": {"type": "integer", "minimum": 0},
                     "timeout_ms": {"type": "integer", "minimum": 100},
@@ -189,6 +236,9 @@ class FlowStep:
     expect: StepExpect | None = None
     next_target: tuple[LocatorCandidate, ...] = ()
     max_pages: int = 1
+    loaded_by: Evidence | None = None
+    shows: Shows | None = None
+    columns: tuple[str, ...] = ()
     confirm: str = "none"
     retries: int = 0
     timeout_ms: int | None = None
@@ -269,9 +319,9 @@ def _validate_fast_path(level: str, steps: list[FlowStep]) -> None:
                     f"fast_path: step '{st.id}' must locate its target with CSS only",
                     step_id=st.id,
                 )
-            if st.next_target:
+            if st.next_target or st.loaded_by is not None or st.shows is not None or st.columns:
                 raise FlowValidationError(
-                    f"fast_path: step '{st.id}' paginates, which needs a browser", step_id=st.id
+                    f"fast_path: step '{st.id}' needs a browser", step_id=st.id
                 )
 
 
@@ -502,6 +552,33 @@ def validate_flow_data(data: Any) -> FlowDefinition:
                             step_id=sid,
                         )
 
+        loaded_by: Evidence | None = None
+        if raw_step.get("loaded_by") is not None:
+            loaded_by = from_data(raw_step["loaded_by"])
+            if action != "read_table":
+                raise FlowValidationError("loaded_by is for read_table only", step_id=sid)
+            if not {a.after for a in loaded_by.answers} <= seen_ids:
+                raise FlowValidationError("loaded_by names no earlier step", step_id=sid)
+            if unknown := loaded_by.inputs() - set(inputs):
+                raise FlowValidationError(
+                    f"loaded_by uses unknown inputs {sorted(unknown)}", step_id=sid
+                )
+
+        shows: Shows | None = None
+        if raw_step.get("shows") is not None:
+            shows = shows_from_data(raw_step["shows"])
+            if action != "read_table":
+                raise FlowValidationError("shows is for read_table only", step_id=sid)
+            if unknown := {shows.input, *shows.also} - set(inputs):
+                raise FlowValidationError(
+                    f"shows uses unknown inputs {sorted(unknown)}", step_id=sid
+                )
+            if shows.text and _VAR_REF_RE.findall(shows.text) != [f"input.{shows.input}"]:
+                raise FlowValidationError("shows.text must name its input once", step_id=sid)
+
+        if raw_step.get("columns") and action != "read_table":
+            raise FlowValidationError("columns is for read_table only", step_id=sid)
+
         parsed_steps.append(
             FlowStep(
                 id=sid,
@@ -520,6 +597,9 @@ def validate_flow_data(data: Any) -> FlowDefinition:
                 expect=expect,
                 next_target=n_target,
                 max_pages=int(raw_step.get("max_pages", 1)),
+                loaded_by=loaded_by,
+                shows=shows,
+                columns=tuple(raw_step.get("columns") or ()),
                 confirm=confirm,
                 retries=int(raw_step.get("retries", 0)),
                 timeout_ms=int(raw_step["timeout_ms"]) if raw_step.get("timeout_ms") else None,
@@ -619,6 +699,9 @@ def diff_flows(old_flow: FlowDefinition, new_flow: FlowDefinition) -> FlowDiff:
                     "expect",
                     "next_target",
                     "max_pages",
+                    "loaded_by",
+                    "shows",
+                    "columns",
                     "confirm",
                 )
                 if getattr(prev, fld) != getattr(s, fld)

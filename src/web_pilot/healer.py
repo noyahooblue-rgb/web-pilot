@@ -36,6 +36,7 @@ from web_pilot.flow import (
     validate_flow_data,
 )
 from web_pilot.heuristic import check_thresholds, propose_locator
+from web_pilot.live_page import Traffic
 from web_pilot.llm import (
     ModelAuditEntry,
     ModelCallError,
@@ -274,6 +275,7 @@ def _capture_failure_state(
         in_login_step = [False]
         _install_no_write_route_guard(context, in_login_step)
         page: Page = context.new_page()
+        traffic = Traffic(page)
         try:
             for step in flow.steps:
                 if step.id == failed_step_id:
@@ -285,6 +287,7 @@ def _capture_failure_state(
                     ev = _execute_step(
                         page=page,
                         context=context,
+                        traffic=traffic,
                         flow=flow,
                         step=step,
                         inputs=inputs,
@@ -355,6 +358,7 @@ def _verify_write_flow_safe(
         in_login_step = [False]
         _install_no_write_route_guard(context, in_login_step)
         page: Page = context.new_page()
+        traffic = Traffic(page)
         try:
             for step in patched_flow.steps:
                 if _is_write_step(step, patched_flow.danger_keywords):
@@ -395,6 +399,7 @@ def _verify_write_flow_safe(
                     ev = _execute_step(
                         page=page,
                         context=context,
+                        traffic=traffic,
                         flow=patched_flow,
                         step=step,
                         inputs=inputs,
