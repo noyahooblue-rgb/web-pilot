@@ -38,6 +38,12 @@ _SECRET_WORDS = frozenset(
 _SECRET_RE = re.compile(
     "token|ticket|secret|passw|session|credential|jwt|(access|api|app|private|secret)key"
 )
+#: The name of a box or a field that holds a secret, for a person's window (JavaScript) and here.
+SECRET_FIELD = (
+    r"密码|口令|密钥|秘钥|授权码|鉴权码|签名|凭[证据](?!编?号)|"
+    r"(access|api|app|private|session)[\s_-]?key(?!word)|(access|session)[\s_-]?id|credential|jwt|"
+    r"验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp|ak|sk)\b"
+)
 #: An input shorter than this is not searched for inside words.
 _LONG = 6
 

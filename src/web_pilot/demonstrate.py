@@ -328,7 +328,8 @@ def demonstrate(
         raise DemonstrationError("起始网址里带着登录票据。请先登录，再换成不带票据的网址")
     session = _Session("walk", numbers)
     hosts: dict[str, None] = {}
-    writes: dict[str, None] = {}
+    changes: list[Request] = []  # everything else than reads
+    writes: list[str] = []
     answers: list[Answer] = []
     after: list[int] = []  # for every request in the log, the action before it
 
@@ -337,7 +338,7 @@ def demonstrate(
         if parts.scheme in ("http", "https") and parts.hostname:
             hosts[parts.hostname] = None
             if request.method.upper() not in SAFE_METHODS:
-                writes[f"{request.method.upper()} {shown_address(request.url)}"] = None
+                changes.append(request)
 
     def popped_up(_page: Page) -> None:
         session.handle({"kind": "popup"})
@@ -372,6 +373,8 @@ def demonstrate(
             if on_page is not None:
                 on_page(page)
             _wait(page, session, timeout_s)
+            left = [r for r in changes if which(session.queries or (), r, inputs) is None]
+            writes = [f"{r.method.upper()} {shown_address(r.url)}" for r in left]
         finally:
             browser.close()
     if session.problem:
@@ -406,7 +409,7 @@ def demonstrate(
         headers=[str(h) for h in session.table["headers"]],
         seen=[dict(r) for r in session.table["rows"]],
         version_from="" if session.shows is None else "column" if session.shows.column else "page",
-        writes=[w for w in writes if w not in {f"POST {q.url}" for q in session.queries or ()}],
+        writes=list(dict.fromkeys(writes)),
     )
 
 

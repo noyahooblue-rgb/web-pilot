@@ -29,7 +29,16 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from web_pilot.load_proof import ANY, CLOCK, chooses, like_a_key, made_up, secret_name, words_of
+from web_pilot.load_proof import (
+    ANY,
+    CLOCK,
+    SECRET_FIELD,
+    chooses,
+    like_a_key,
+    made_up,
+    secret_name,
+    words_of,
+)
 
 _INPUT_RE = re.compile(r"\{input\.([A-Za-z0-9_]+)\}")
 _UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
@@ -64,11 +73,22 @@ _CHANGING = frozenset(
 )
 #: "updateTime" and the like name a field, not an operation.
 _HARMLESS_AFTER = frozenset("time date at status".split())
+#: Often a noun, so these only remind: "release/list" is a list.
+_REMINDING = frozenset("audit close finish lock release restart rollback start stop unlock".split())
+#: Names that may choose the operation although no capital letter parts their words. A number in
+#: such a field cannot be left open. "transactionId" is no "actionId".
+_MAY_CHOOSE = re.compile(
+    r"(?<!trans)action|oper|func|service|interface|command|cmd|method|verb|opcode|optype"
+    r"|(code|type|status|state)$|^(act|do|opr)$"
+)
+#: Names of secrets as they are written in a body, besides those of a box on a page.
+_SECRET_IN_BODY = re.compile(rf"{SECRET_FIELD}|(?<!by)pass$|cookie|saml", re.ASCII | re.IGNORECASE)
 _CHANGING_ZH = re.compile(
     r"(?<![已待未])(删除|新增|修改|提交|发布|审批|取消|保存|作废)(?![中人时])"
 )
 
-#: Where a value is: its section, then the names of the fields around it, its own last.
+#: Where a value is: its section, then the names of the fields around it, its own last. The place in
+#: a list is a name of its own, "第 2 个".
 Place = tuple[str, ...]
 
 
@@ -115,7 +135,7 @@ class QueryPost:
                 done = {k: walk((*place, k), value[k]) for k in sorted(value)}
                 return {k: done[k] for k in value}
             if isinstance(value, list) and value:
-                return [walk(place, v) for v in value]
+                return [walk((*place, f"第 {i} 个"), v) for i, v in enumerate(value, 1)]
             return leaf(place, value)
 
         query, headers = pairs("query", self.query), pairs("header", self.headers)
@@ -203,9 +223,13 @@ def read_request(url: str, headers: Mapping[str, str], body: bytes | None) -> Qu
     if any("method" in name for name in names):  # X-HTTP-Method and its relatives
         raise ShapeError("请求头里要求改用别的方法")
     content_type = names.get("content-type", "").strip().lower()
+    try:
+        query = tuple(parse_qsl(parts.query, keep_blank_values=True, errors="strict"))
+    except ValueError:
+        raise ShapeError("看不懂网址里的参数") from None
     plain = QueryPost(
         f"{parts.scheme}://{parts.netloc}{parts.path or '/'}",
-        tuple(parse_qsl(parts.query, keep_blank_values=True)),
+        query,
         tuple(
             sorted(
                 (k, v)
@@ -241,6 +265,10 @@ def read_request(url: str, headers: Mapping[str, str], body: bytes | None) -> Qu
 
 def _choosing(place: Place) -> bool:
     return any(map(chooses, place[1:]))
+
+
+def _may_choose(place: Place) -> bool:
+    return _choosing(place) or any(_MAY_CHOOSE.search(name.lower()) for name in place[1:])
 
 
 def _marked(mark: str, value: Any) -> str:
@@ -297,7 +325,9 @@ def candidate(raw: QueryPost, inputs: Mapping[str, str]) -> Candidate:
             )
             if "{input." in value:
                 return value
-        for mark in ("{number}", "{uuid}") if place[0] != "header" else ():
+        for mark in (
+            ("{number}", "{uuid}") if place[0] != "header" and not _may_choose(place) else ()
+        ):
             if _fits(_marked(mark, value), value):
                 may_differ[no] = _marked(mark, value)
         return value
@@ -318,9 +348,14 @@ def _private(place: Place, value: Any) -> bool:
     if value is None or isinstance(value, bool) or value == "":
         return False
     # A "code" is a module's or a system's as often as a ticket; a ticket looks made up.
-    if any(secret_name(re.sub(r"(?i)code(?![a-z])", "", name)) for name in place[1:]):
-        return True
+    names = list(place[1:])
     text = _INPUT_RE.sub(" ", str(value))
+    if place[0] != "header":
+        names += re.findall(r"([\w-]+)\s*[=:]", text)  # "user=a&password=b" within one value
+        if any(map(_SECRET_IN_BODY.search, names)):
+            return True
+    if any(secret_name(re.sub(r"(?i)code(?![a-z])", "", name)) for name in names):
+        return True
     if re.fullmatch(_UUID, text):
         return place[0] == "header"  # there it only numbers the request
     return "eyJ" in text or made_up(text) or like_a_key(text)
@@ -329,11 +364,11 @@ def _private(place: Place, value: Any) -> bool:
 # ---- what no request may have -----------------------------------------------------------------
 
 
-def changing_word(text: str) -> str:
+def changing_word(text: str, more: frozenset[str] = frozenset()) -> str:
     """A word in ``text`` that names a changing operation, or ""."""
     words = words_of(text)
     for word, after in zip(words, [*words[1:], ""], strict=False):
-        if word in _CHANGING and after not in _HARMLESS_AFTER:
+        if word in _CHANGING | more and after not in _HARMLESS_AFTER:
             return word
     hit = _CHANGING_ZH.search(text)
     return hit.group() if hit else ""
@@ -367,7 +402,8 @@ def problem(entry: QueryPost) -> str:
                 return f"{where} 不能不核对"
             continue
         if _is_mark(value):
-            if _choosing(place) or place[0] == "header":
+            named = value.replace(_INT, "}") in ("{number}", "{uuid}")
+            if _choosing(place) or place[0] == "header" or (named and _may_choose(place)):
                 return f"{where} 决定做什么操作，不能设成会变"
             name = value.replace(_INT, "}")
             if name in ("{page}", "{time}") and _by_name(place) != name:
@@ -390,10 +426,11 @@ def problem(entry: QueryPost) -> str:
 
 def reminder(entry: QueryPost) -> str:
     """A word that the person should look at twice, or "". It decides nothing."""
-    texts = [urlsplit(entry.url).path]
-    for place, value in entry.leaves():
-        texts += [*place[1:], value if isinstance(value, str) else ""]
-    return next((word for word in map(changing_word, texts) if word), "")
+    leaves = entry.leaves()
+    texts = [urlsplit(entry.url).path, *(v for _, v in leaves if isinstance(v, str))]
+    found = [changing_word(text, _REMINDING) for text in texts]
+    found += [changing_word(name) for place, _ in leaves for name in place[1:]]
+    return next(filter(None, found), "")
 
 
 # ---- replay -----------------------------------------------------------------------------------

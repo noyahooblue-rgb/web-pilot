@@ -374,12 +374,20 @@ def _check_expect(page: Page, expect: StepExpect, timeout_ms: int) -> str | None
     return last_err or "expectation not satisfied"
 
 
+#: What a SharedWorker asks for belongs to no page: Playwright does not show it, so the readonly
+#: guard could not stop its POST.
+_BROWSER_ARGS = ("--disable-shared-workers",)
+
+
 def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
+    def launch(**kwargs: Any) -> Browser:
+        return cast(Browser, pw.chromium.launch(headless=headless, args=_BROWSER_ARGS, **kwargs))
+
     env_bin = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", "").strip()
     if env_bin:
-        return cast(Browser, pw.chromium.launch(headless=headless, executable_path=env_bin))
+        return launch(executable_path=env_bin)
     try:
-        return cast(Browser, pw.chromium.launch(headless=headless))
+        return launch()
     except Exception:
         for candidate in (
             "/usr/bin/chromium",
@@ -387,10 +395,7 @@ def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
             "/usr/bin/google-chrome",
         ):
             if shutil.which(candidate) or Path(candidate).exists():
-                return cast(
-                    Browser,
-                    pw.chromium.launch(headless=headless, executable_path=candidate),
-                )
+                return launch(executable_path=candidate)
         raise
 
 

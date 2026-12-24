@@ -98,6 +98,9 @@ def test_a_confirmed_request_is_kept() -> None:
         entry(headers=[["x-target", "{number}"]]),
         entry(json={"data": '{"password":"x"}'}),
         entry(json={"accessKey": "x"}),
+        entry(json={"opcode": "{number}"}),
+        entry(json={"calls": [{"actionid": "{uuid}"}]}),
+        entry(json={"userpwd": "x"}),
     ],
 )
 def test_an_unsafe_entry_is_refused(bad: Any) -> None:
@@ -187,6 +190,12 @@ def test_what_a_recording_keeps() -> None:
         ({"a": "eyJhbGciOi.x"}, None),
         ({"a": "FAKE9Xy2Zp8Qw4Mn7Vb3"}, None),
         ({"code": "FAKE9Xy2Zp8Qw4Mn7Vb3"}, None),
+        ({"密码": "x"}, None),
+        ({"userPass": "x"}, None),
+        ({"ak": "x"}, None),
+        ({"captcha": "x7"}, None),
+        ({"in": [{"sk": 7}]}, None),
+        ({"text": "user=a&password=b"}, None),
         ({}, {"X-HTTP-Method": "DELETE"}),
         ({}, {"X-Method-Override": "DELETE"}),
         ({}, {"X-Auth-Action": "FAKE9Xy2Zp8Qw4Mn7Vb3"}),
@@ -206,6 +215,36 @@ def test_an_address_that_cannot_be_confirmed(url: str) -> None:
     with pytest.raises(ShapeError) as caught:
         candidate(raw(url=url), {"version": V1})
     assert "pw" not in str(caught.value) and V1 not in str(caught.value)
+
+
+@pytest.mark.parametrize("url", [f"{LIST}?v=%ff", f"{LIST}?%fe=1"])
+def test_a_query_string_that_cannot_be_read(url: str) -> None:
+    with pytest.raises(ShapeError):
+        raw(url=url)
+
+
+@pytest.mark.parametrize(
+    "name", "opcode optype cmdid funcid serviceid transcode actionid verb do opCode".split()
+)
+def test_a_number_that_may_choose_the_operation_cannot_be_left_open(name: str) -> None:
+    assert not candidate(raw({name: 123456}), {}).may_differ
+    assert not candidate(raw({name: [{"id": 123456}]}), {}).may_differ
+
+
+def test_a_list_says_which_one_it_is() -> None:
+    calls = [{"id": 1001, "op": "list"}, {"id": 8831, "op": "close"}]
+    found = candidate(raw({"calls": calls, "transactionId": [7001, 7002]}), {})
+    lines = found.entry.lines()
+    assert "内容 calls.第 2 个.id = 8831" in lines and "内容 transactionId.第 1 个 = 7001" in lines
+    assert len(found.may_differ) == 4
+
+
+@pytest.mark.parametrize(
+    ("body", "word"),
+    [({"cmd2": "order.close"}, "close"), ({"a": "rollback"}, "rollback"), ({"start": 0}, "")],
+)
+def test_words_that_only_remind(body: dict[str, Any], word: str) -> None:
+    assert reminder(candidate(raw(body), {}).entry) == word
 
 
 def test_ordinary_fields_can_be_confirmed() -> None:
@@ -377,6 +416,9 @@ SERVICE += "while(!s.controller)await new Promise(r=>setTimeout(r,20));await fet
 # The browser does not show the body of a stream; it looks like a request without one.
 STREAM = "const s=new ReadableStream({start(c){c.enqueue(new Uint8Array([100]));c.close()}});"
 STREAM += "await fetch('/api/none',{method:'POST',body:s,duplex:'half'})"
+# What it asks for belongs to no page, so nobody could stop it: there is none.
+SHARED = "const s=new Blob([`fetch('${location.origin}/api/%s',{method:'POST',body:'x'})`]);"
+SHARED += "new SharedWorker(URL.createObjectURL(s))"
 OK, REDIR = '/api/gw {"op":"list"}', '/api/redir {"op":"list"}'
 
 
@@ -559,6 +601,25 @@ const ask = async () => {
 ask(); setInterval(ask, 1500);</script>"""
 
 
+def searches_and_lists(page: Page, ticked: Callable[[list[Any]], list[Any]]) -> None:
+    page.set_default_timeout(4000)
+    page.locator("#q").click()
+    page.keyboard.type(V1, delay=20)
+    page.locator("#s").click()
+    page.get_by_role("link", name=V1, exact=True).click()
+    page.get_by_text("B44 p1 a").wait_for()
+    button(page, "到了，选表格")
+    page.get_by_text("B44 p1 a").click()
+    button(page, "只有一页")
+    page.locator("#h").click()
+    boxes = page.get_by_label(re.compile("只是查询"))
+    boxes.nth(1).wait_for()
+    for box in ticked(boxes.all()):
+        box.check()
+    button(page, "勾好了")
+    button(page, "没有，保存")
+
+
 @pytest.mark.parametrize("event", ["s.onclick = ask", "q.oninput = ask", "SLOW"])
 def test_a_search_and_a_list_that_both_ask_with_post(site: Any, tmp_path: Path, event: str) -> None:
     """The search belongs to a document that is gone; the list asks again and again."""
@@ -568,21 +629,7 @@ def test_a_search_and_a_list_that_both_ask_with_post(site: Any, tmp_path: Path, 
     base, got = site({"/order": ORDER, "/": search})
 
     def person(page: Page) -> None:
-        page.set_default_timeout(4000)
-        page.locator("#q").click()
-        page.keyboard.type(V1, delay=20)
-        page.locator("#s").click()
-        page.get_by_role("link", name=V1, exact=True).click()
-        page.get_by_text("B44 p1 a").wait_for()
-        button(page, "到了，选表格")
-        page.get_by_text("B44 p1 a").click()
-        button(page, "只有一页")
-        page.locator("#h").click()
-        boxes = page.get_by_label(re.compile("只是查询"))
-        for box in boxes.all():
-            box.check()
-        button(page, "勾好了")
-        button(page, "没有，保存")
+        searches_and_lists(page, lambda boxes: boxes)
 
     demo = demonstrate(
         base,
@@ -599,3 +646,54 @@ def test_a_search_and_a_list_that_both_ask_with_post(site: Any, tmp_path: Path, 
         result.error
     )
     assert '"op":"search","v":"DEMO-APP_V01.1_B45"' in got[0]
+
+
+@pytest.mark.parametrize("queries", [True, False])
+def test_a_shared_worker_sends_nothing(site: Any, tmp_path: Path, queries: bool) -> None:
+    script = "".join(f"try{{{SHARED % p}}}catch(e){{}};" for p in ("delete", "redir"))
+    script = script.replace("const s", "var s")
+    base, got = site(f"<!doctype html><p>x</p><script>{script}</script>")
+    data: dict[str, Any] = flow() | {"sites": ["127.0.0.1"]}
+    if queries:
+        data["query_posts"] = [{"url": f"{base}/api/redir", "content_type": ""}]
+    else:
+        del data["query_posts"]
+    data["steps"][0]["url"] = base
+    data["steps"].append(
+        {"id": "p", "intent": "x", "action": "wait_for"}
+        | {"target": [{"strategy": "text", "value": "never"}]}
+    )
+    run(validate_flow_data(data), {"version": V1}, None, tmp_path, timeout_ms=1500)
+    assert got == []  # what the guard saw would say nothing here
+
+
+def test_a_recording_has_no_shared_workers_either(site: Any) -> None:
+    base, _ = site("<!doctype html><p>x</p>")
+    seen: list[Any] = []
+
+    def person(page: Page) -> None:
+        seen.append(page.evaluate("typeof SharedWorker"))
+        button(page, "到了，选表格")
+        page.close()
+
+    with pytest.raises(DemonstrationError):
+        demonstrate(base, name="d", inputs={}, headless=True, on_page=person)
+    assert seen == ["undefined"]
+
+
+def test_what_was_not_confirmed_is_told_though_the_address_is_the_same(site: Any) -> None:
+    """The search of the page before is not ticked; the list, at the same address, is."""
+    base, _ = site({"/order": ORDER, "/": SEARCH.replace("EVENT", "s.onclick = ask")})
+
+    def person(page: Page) -> None:
+        searches_and_lists(page, lambda boxes: boxes[1:])
+
+    demo = demonstrate(
+        base,
+        name="d",
+        inputs={"version": V1},
+        versions=["version"],
+        headless=True,
+        on_page=person,
+    )
+    assert demo.writes == [f"POST {base}/api/gw"]
