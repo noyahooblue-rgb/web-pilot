@@ -360,7 +360,7 @@ def test_the_table_is_read_only_after_its_query_answered(name: str, tmp_path: Pa
         assert [r["模块"] for r in result.outputs["rows"]] == wanted
 
 
-NO_PROOF = {"loaded_by": {"answers": []}}
+NO_PROOF: dict[str, Any] = {"loaded_by": {"answers": []}}
 
 
 @pytest.mark.parametrize(
