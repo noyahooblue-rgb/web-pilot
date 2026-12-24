@@ -67,6 +67,7 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
         },
         "login": {"type": ["string", "null"]},
         "login_path": {"type": "string"},
+        "query_posts": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "extra_danger_keywords": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
@@ -205,6 +206,7 @@ class FlowDefinition:
     outputs: dict[str, str] = field(default_factory=dict)
     login: str | None = None
     login_path: str | None = None
+    query_posts: tuple[str, ...] = ()
     extra_danger_keywords: tuple[str, ...] = ()
     hitl_selectors: tuple[str, ...] = ()
     hitl_keywords: tuple[str, ...] = ()
@@ -292,6 +294,26 @@ def _validate_login_path(path: str, danger_words: tuple[str, ...]) -> str:
     if hit is not None:
         raise FlowValidationError(f"login_path contains the danger word '{hit}'")
     return path
+
+
+def _validate_query_post(url: str, sites: tuple[str, ...], danger_words: tuple[str, ...]) -> str:
+    """One address that a readonly flow may POST to because a person confirmed it only queries."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.query or parts.fragment:
+        raise FlowValidationError(f"query_posts needs plain http(s) addresses without query: {url}")
+    if parts.username or parts.password or not _LOGIN_PATH_RE.match(parts.path):
+        raise FlowValidationError(f"query_posts has an address with an unusual form: {url}")
+    decoded = urllib.parse.unquote(parts.path)
+    if any(seg in {".", ".."} for seg in decoded.split("/")):
+        raise FlowValidationError("query_posts must not contain dot segments")
+    hit = matches_danger_keyword(decoded, danger_words)
+    if hit is not None:
+        raise FlowValidationError(f"query_posts address contains the danger word '{hit}': {url}")
+    from web_pilot.site_gate import is_site_allowed  # that module imports this one
+
+    if not is_site_allowed(url, sites):
+        raise FlowValidationError(f"query_posts address is not in sites: {url}")
+    return url
 
 
 def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCandidate, ...]:
@@ -387,6 +409,12 @@ def validate_flow_data(data: Any) -> FlowDefinition:
     login_path: str | None = None
     if "login_path" in data:
         login_path = _validate_login_path(str(data["login_path"]), danger_words)
+
+    query_posts = tuple(
+        _validate_query_post(str(url), sites, danger_words) for url in data.get("query_posts") or []
+    )
+    if query_posts and level != "readonly":
+        raise FlowValidationError("query_posts is for readonly flows only")
 
     defined_inputs = set(inputs.keys())
     seen_ids: set[str] = set()
@@ -550,6 +578,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
         outputs=outputs,
         login=str(data["login"]) if data.get("login") else None,
         login_path=login_path,
+        query_posts=query_posts,
         extra_danger_keywords=extra_danger,
         hitl_selectors=tuple(str(x) for x in (data.get("hitl_selectors") or [])),
         hitl_keywords=tuple(str(x) for x in (data.get("hitl_keywords") or [])),

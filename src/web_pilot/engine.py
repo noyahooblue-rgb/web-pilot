@@ -10,7 +10,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
@@ -59,6 +59,8 @@ from web_pilot.sanitize import sanitize_error, scrub_secrets
 from web_pilot.site_gate import close_gated, gate_for, is_site_allowed, new_gated_context
 
 _VAR_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_.:-]+)\}")
+
+_INPUT_REF_RE = re.compile(r"\{input\.([a-zA-Z0-9_-]+)\}")
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -237,6 +239,20 @@ def _build_locator(page: Page, cand: LocatorCandidate) -> Locator:
     if st == "css":
         return page.locator(cand.value)
     raise ValueError(f"unsupported locator strategy: {st}")
+
+
+def _fill_in(
+    candidates: tuple[LocatorCandidate, ...], inputs: dict[str, Any]
+) -> tuple[LocatorCandidate, ...]:
+    """Candidates whose text names an input, such as the link that is called like the version."""
+
+    def text(raw: str) -> str:
+        return _INPUT_REF_RE.sub(lambda m: str(inputs.get(m.group(1), m.group(0))), raw)
+
+    return tuple(
+        c if c.strategy == "css" else replace(c, name=text(c.name), value=text(c.value))
+        for c in candidates
+    )
 
 
 def _resolve_locator(
@@ -536,7 +552,7 @@ def run(
         in_login_step = [False]
         if flow.level == "readonly":
             # S4 network-level readonly fallback (shared implementation, see net_guard).
-            install_readonly_guard(context, in_login_step)
+            install_readonly_guard(context, in_login_step, query_posts=flow.query_posts)
             if policy_for(context) is None:
                 close_gated(context)
                 raise RuntimeError("network guard is not installed on the run's context")
@@ -678,6 +694,7 @@ def _execute_step(
 ) -> StepEvidence:
     t0 = time.monotonic()
     step_timeout = step.timeout_ms or default_timeout_ms
+    step = replace(step, target=_fill_in(step.target, inputs))
     before_path = ev_dir / f"{step.id}_before.png"
     after_path = ev_dir / f"{step.id}_after.png"
     retained: list[str | None] = last_shot if last_shot is not None else [None]
@@ -766,6 +783,9 @@ def _execute_step(
         finally:
             close_policy(context)
         return None
+
+    if step.action in {"click", "fill", "select", "check", "press"}:
+        traffic.begin()
 
     try:
         if step.confirm == "human" and step.action not in {"click", "read_table"}:
@@ -1193,6 +1213,8 @@ def _execute_step(
             if exp_err is not None:
                 return _finish("failed", ReasonCode.EXPECT_FAILED, exp_err)
 
+        if step.action in {"click", "fill", "select", "check", "press"}:
+            traffic.touch()
         return _finish("passed", ReasonCode.OK, out_val=step_output)
 
     except CredentialError as exc:

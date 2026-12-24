@@ -57,7 +57,8 @@ class Traffic:
 
     def _lost(self, request: Request) -> None:
         self._end(request)
-        if request.resource_type in _DATA:
+        # ERR_ABORTED: the page itself gave it up, for a newer query or by moving on.
+        if request.resource_type in _DATA and "ERR_ABORTED" not in (request.failure or ""):
             self.failed += 1
 
     def _answer(self, response: Response) -> None:
@@ -85,6 +86,11 @@ class Traffic:
         """Start a new quiet period."""
         self._last = time.monotonic()
 
+    def begin(self) -> None:
+        """Something is about to be done to the page; what failed before it no longer matters."""
+        self.failed = 0
+        self.touch()
+
     def settle(self, deadline: float) -> None:
         self.wait(deadline, lambda: False)
 
@@ -96,10 +102,10 @@ def at_end(next_button: Locator) -> bool:
 def settled_rows(traffic: Traffic, read: Callable[[], Rows], timeout_s: float) -> Rows:
     """The rows of the page that is showing, once it has finished loading."""
     traffic.settle(time.monotonic() + timeout_s)
-    rows = read()
-    if not rows and traffic.failed:
-        raise IncompleteError("the table is empty and a request of the page failed")
-    return rows
+    if traffic.failed:
+        # What shows may be empty or left over from before the last action.
+        raise IncompleteError("a request of the page failed or was blocked, the table may be old")
+    return read()
 
 
 def rows_after_click(

@@ -1,0 +1,255 @@
+"""A person shows the way once; the flow finds it again, also for another version."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections.abc import Callable, Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import pytest
+import yaml
+from playwright.sync_api import Page
+
+from web_pilot.credentials import EncryptedStorageStateVault
+from web_pilot.demonstrate import (
+    Demonstration,
+    DemonstrationError,
+    allow_queries,
+    demonstrate,
+    sign_in,
+    verify,
+)
+from web_pilot.engine import run
+from web_pilot.flow import validate_flow_data
+
+V1, V2 = "DEMO-APP_V01.1_B44", "DEMO-APP_V01.1_B45"
+SECRET = "FAKE-secret-1"
+
+SEARCH = """<!doctype html><meta charset="utf-8"><title>DEMO</title>
+<label>批次选择 <select id="batch"><option value="">全部</option>
+<option value="b1">一批</option></select></label>
+<label>版本 <input id="v"></label><span class="btn" onclick="query()">查 询</span>
+<button>高级查询</button><a href="/pw">设置</a><iframe src="/frame"></iframe>
+<table><thead><tr><th>单号</th><th>版本</th></tr></thead><tbody id="out">
+<tr><td>0</td><td><a href="/order/OLD">OLD</a></td></tr></tbody></table>
+<script>
+async function query() {
+  const q = new URLSearchParams({v: document.getElementById('v').value,
+                                 b: document.getElementById('batch').value});
+  const d = await (await fetch('/api/orders?' + q, {method: METHOD})).json();
+  document.getElementById('out').innerHTML =
+    d.map((v, i) => `<tr><td>${i}</td><td><a href="/order/${v}">${v}</a></td></tr>`).join('');
+}
+</script>"""
+
+ORDER = """<!doctype html><meta charset="utf-8"><title>DEMO</title><h1>发版单</h1>
+<div class="grid"><table><thead><tr><th>模块</th><th>提交号</th></tr></thead></table>
+<table><tbody></tbody></table></div><button id="next">下一页</button>
+<script>
+let page = 0;
+async function load(n) {
+  const order = location.pathname.split('/')[2];
+  const d = await (await fetch('/api/rows?p=' + n + '&o=' + order)).json();
+  page = n;
+  document.querySelector('tbody').innerHTML =
+    d.map(m => `<tr><td>${m}</td><td>c-${m}</td></tr>`).join('');
+  document.getElementById('next').disabled = n === 1;
+}
+document.getElementById('next').onclick = () => load(page + 1);
+load(0);
+</script>"""
+
+PASSWORD = '<!doctype html><meta charset="utf-8"><input type="password" aria-label="PIN">'
+FRAME = '<!doctype html><meta charset="utf-8"><button>框里的按钮</button>'
+
+
+class Handler(BaseHTTPRequestHandler):
+    method = "GET"
+
+    def log_message(self, *_: Any) -> None: ...
+
+    def do_GET(self) -> None:
+        parts = urlsplit(self.path)
+        query = parse_qs(parts.query)
+        signed_in = "sid=1" in (self.headers.get("Cookie") or "")
+        kind, extra = "text/html; charset=utf-8", {}
+        if parts.path == "/in":
+            body, extra = "<!doctype html><p>ok</p>", {"Set-Cookie": "sid=1; HttpOnly"}
+        elif parts.path == "/pw":
+            body = PASSWORD
+        elif parts.path == "/frame":
+            body = FRAME
+        elif not signed_in:
+            body = "<!doctype html><p>sign in first</p>"
+        elif parts.path.startswith("/api/"):
+            time.sleep(0.3)
+            kind = "application/json"
+            if parts.path == "/api/orders":
+                wanted = query.get("v", [""])[0]
+                body = json.dumps([v for v in (V1, V2, "DEMO-X") if wanted in v])
+            else:
+                order, n = query["o"][0], query["p"][0]
+                body = json.dumps([f"{order[-3:]}-m{n}{i}" for i in "ab"])
+        else:
+            page = ORDER if unquote(parts.path).startswith("/order/") else SEARCH
+            body = page.replace("METHOD", json.dumps(self.method))
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        for name, value in extra.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_POST = do_GET
+
+
+@pytest.fixture
+def site() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), type("Site", (Handler,), {}))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def vault(tmp_path: Path, site: str) -> EncryptedStorageStateVault:
+    """The session of a person who signed in by hand; the cookie ends with the browser."""
+    kept = EncryptedStorageStateVault(tmp_path / "state.bin")
+    sign_in(f"{site}/in", kept, headless=True, on_page=lambda p: press_bar(p, "登录好了"))
+    return kept
+
+
+def press_bar(page: Page, title: str) -> None:
+    page.get_by_role("button", name=title, exact=True).click()
+
+
+def to_the_order(page: Page) -> None:
+    page.locator("#batch").focus()
+    page.keyboard.press("ArrowDown")
+    page.locator("#v").click()
+    page.keyboard.type(V1)
+    page.get_by_text("查 询", exact=True).click()
+    page.get_by_role("link", name=V1).click()
+    page.get_by_text("B44-m0a", exact=True).wait_for()
+
+
+def pick_the_table(page: Page) -> None:
+    press_bar(page, "到了，选表格")
+    page.get_by_text("c-B44-m0a").click()
+    page.get_by_role("button", name="下一页").click()
+
+
+def show(
+    site: str, vault: EncryptedStorageStateVault, *steps: Callable[[Page], None], path: str = "/"
+) -> Demonstration:
+    def person(page: Page) -> None:
+        page.set_default_timeout(5000)
+        for step in steps:
+            step(page)
+
+    return demonstrate(
+        site + path, name="demo", inputs={"version": V1}, vault=vault, headless=True, on_page=person
+    )
+
+
+def test_the_flow_works_for_the_next_version(
+    site: str, vault: EncryptedStorageStateVault, tmp_path: Path
+) -> None:
+    demo = show(site, vault, to_the_order, pick_the_table)
+    text = yaml.safe_dump(demo.flow, allow_unicode=True)
+    assert V1 not in text and "{input.version}" in text
+    assert [s["action"] for s in demo.flow["steps"]] == [
+        *("goto", "select", "fill", "click", "click", "read_table")
+    ]
+    assert demo.headers == ["模块", "提交号"] and len(demo.seen) == 2 and not demo.writes
+
+    state = tmp_path / "state.bin"
+    verify(demo, {"version": V1}, tmp_path / "v", vault_path=state, headless=True)
+    flow = validate_flow_data(yaml.safe_load(text))
+    result = run(flow, {"version": V2}, None, tmp_path / "w", storage_state_path=state)
+    assert result.status == "passed", result.error
+    assert [r["模块"] for r in result.outputs["rows"]] == [
+        "B45-m0a",
+        "B45-m0b",
+        "B45-m1a",
+        "B45-m1b",
+    ]
+
+
+def test_rows_from_before_the_query_are_never_the_answer(
+    site: str, vault: EncryptedStorageStateVault, tmp_path: Path
+) -> None:
+    """A page that queries with POST: a readonly replay blocks it and must not read the old rows."""
+    port = int(site.rsplit(":", 1)[1])
+    server = ThreadingHTTPServer(("127.0.0.1", 0), type("Post", (Handler,), {"method": "POST"}))
+    assert server.server_port != port
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    other = f"http://127.0.0.1:{server.server_port}"
+    try:
+
+        def person(page: Page) -> None:
+            page.get_by_text("查 询", exact=True).click()
+            page.get_by_role("link", name=V2).wait_for()
+            press_bar(page, "到了，选表格")
+            page.get_by_text(V2).click()
+            press_bar(page, "只有一页")
+
+        demo = show(other, vault, person)
+        assert demo.writes == [f"POST {other}/api/orders"]
+        with pytest.raises(DemonstrationError, match="/api/orders"):
+            verify(
+                demo, {"version": V1}, tmp_path, vault_path=tmp_path / "state.bin", headless=True
+            )
+        # Once the person confirmed that it only queries, the same steps work.
+        with_query = allow_queries(demo, demo.writes)
+        assert with_query.flow["query_posts"] == [f"{other}/api/orders"]
+        state = tmp_path / "state.bin"
+        result = verify(with_query, {"version": V1}, tmp_path, vault_path=state, headless=True)
+        assert not result.blocked_requests
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_password_box_voids_the_recording(site: str, vault: EncryptedStorageStateVault) -> None:
+    def types_it(page: Page) -> None:
+        page.locator("input").focus()
+        page.keyboard.type(SECRET)
+
+    with pytest.raises(DemonstrationError, match="密码框") as caught:
+        show(site, vault, types_it, path="/pw")
+    assert SECRET not in str(caught.value)
+
+
+@pytest.mark.parametrize("where", ["iframe", "popup"])
+def test_what_cannot_be_replayed_stops_the_recording(
+    site: str, vault: EncryptedStorageStateVault, where: str
+) -> None:
+    def person(page: Page) -> None:
+        if where == "iframe":
+            page.frame_locator("iframe").get_by_role("button").click()
+        else:
+            page.get_by_role("link", name="设置").click(modifiers=["ControlOrMeta"])
+
+    with pytest.raises(DemonstrationError, match="iframe" if where == "iframe" else "新窗口"):
+        show(site, vault, person)
+
+
+def test_a_dangerous_click_is_refused(site: str, vault: EncryptedStorageStateVault) -> None:
+    def person(page: Page) -> None:
+        page.evaluate("document.querySelector('button').textContent = '提交'")
+        page.get_by_role("button", name="提交").click()
+        page.goto(f"{site}/order/{V1}")
+        page.get_by_text("B44-m0a", exact=True).wait_for()
+        pick_the_table(page)
+
+    with pytest.raises(DemonstrationError, match="提交"):
+        show(site, vault, person)
