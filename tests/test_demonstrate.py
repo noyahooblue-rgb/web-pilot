@@ -14,13 +14,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 import yaml
-from playwright.sync_api import Page
+from playwright.sync_api import Page, expect
 
 from web_pilot.credentials import EncryptedStorageStateVault
 from web_pilot.demonstrate import (
     Demonstration,
     DemonstrationError,
-    allow_queries,
     demonstrate,
     sign_in,
     verify,
@@ -148,6 +147,11 @@ def pick_the_table(page: Page) -> None:
     page.get_by_role("button", name="下一页").click()
 
 
+def nothing_secret(page: Page) -> None:
+    expect(page.get_by_text(f"版本：{V1}")).to_be_visible()  # what was typed, to look over
+    press_bar(page, "没有，保存")
+
+
 def show(
     site: str, vault: EncryptedStorageStateVault, *steps: Callable[[Page], None], path: str = "/"
 ) -> Demonstration:
@@ -169,7 +173,7 @@ def show(
 def test_the_flow_works_for_the_next_version(
     site: str, vault: EncryptedStorageStateVault, tmp_path: Path
 ) -> None:
-    demo = show(site, vault, to_the_order, pick_the_table)
+    demo = show(site, vault, to_the_order, pick_the_table, nothing_secret)
     text = yaml.safe_dump(demo.flow, allow_unicode=True)
     assert V1 not in text and "{input.version}" in text
     assert [s["action"] for s in demo.flow["steps"]] == [
@@ -191,42 +195,80 @@ def test_the_flow_works_for_the_next_version(
     ]
 
 
-def test_rows_from_before_the_query_are_never_the_answer(
-    site: str, vault: EncryptedStorageStateVault, tmp_path: Path
+def type_and_pick(page: Page, text: str, row: str) -> None:
+    page.locator("#v").click()
+    page.keyboard.type(text)
+    if row != "OLD":
+        page.get_by_text("查 询", exact=True).click()
+        page.get_by_role("link", name=row).wait_for()
+    press_bar(page, "到了，选表格")
+    page.get_by_text(row).click()
+    press_bar(page, "只有一页")
+
+
+def test_a_list_that_is_queried_with_post_is_refused_at_once(
+    vault: EncryptedStorageStateVault,
 ) -> None:
-    """A page that queries with POST: a readonly replay blocks it and must not read the old rows."""
-    port = int(site.rsplit(":", 1)[1])
     server = ThreadingHTTPServer(("127.0.0.1", 0), type("Post", (Handler,), {"method": "POST"}))
-    assert server.server_port != port
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    other = f"http://127.0.0.1:{server.server_port}"
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def person(page: Page) -> None:
+        type_and_pick(page, V2, V2)
+        press_bar(page, "没有，保存")
+
     try:
-
-        def person(page: Page) -> None:
-            page.get_by_text("查 询", exact=True).click()
-            page.get_by_role("link", name=V2).wait_for()
-            press_bar(page, "到了，选表格")
-            page.get_by_text(V2).click()
-            press_bar(page, "只有一页")
-
-        demo = show(other, vault, person)
-        sent = f"POST {other}/api/orders?v=&b="
-        assert demo.writes == [sent]
-        with pytest.raises(DemonstrationError, match="/api/orders"):
-            verify(
-                demo, {"version": V1}, tmp_path, vault_path=tmp_path / "state.bin", headless=True
-            )
-        # Once the person confirmed that it only queries, the same steps work.
-        with_query = allow_queries(demo, demo.writes)
-        assert with_query.flow["query_posts"] == [
-            {"url": f"{other}/api/orders", "query": [["v", ""], ["b", ""]]}
-        ]
-        state = tmp_path / "state.bin"
-        result = verify(with_query, {"version": V1}, tmp_path, vault_path=state, headless=True)
-        assert not result.blocked_requests
+        with pytest.raises(DemonstrationError, match="手工填写") as caught:
+            show(base, vault, person)
+        assert f"POST {base}/api/orders" in str(caught.value)
+        assert V2 not in str(caught.value)  # not the query string
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_the_recording_keeps_what_loaded_the_table(
+    site: str, vault: EncryptedStorageStateVault
+) -> None:
+    demo = show(site, vault, to_the_order, pick_the_table, nothing_secret)
+    *steps, read = demo.flow["steps"]
+    rows = {"url": f"{site}/api/rows", "query": [["p", "0"], ["o", "{input.version}"]]}
+    assert read["loaded_by"] == {
+        "after": steps[-1]["id"],  # the click on the version
+        "answers": [
+            {"url": f"{site}/order/{{input.version}}", "query": [], "type": "text/html"},
+            rows | {"type": "application/json"},
+        ],
+    }
+
+
+def test_a_typed_secret_can_be_taken_back(site: str, vault: EncryptedStorageStateVault) -> None:
+    def person(page: Page) -> None:
+        type_and_pick(page, SECRET, "OLD")
+        press_bar(page, "有，作废")
+
+    with pytest.raises(DemonstrationError, match="作废") as caught:
+        show(site, vault, person)
+    assert SECRET not in str(caught.value)
+
+
+def test_an_input_that_is_too_short_to_tell_is_not_guessed(
+    site: str, vault: EncryptedStorageStateVault
+) -> None:
+    def person(page: Page) -> None:
+        page.set_default_timeout(5000)
+        type_and_pick(page, "1", "OLD")
+        press_bar(page, "没有，保存")
+
+    with pytest.raises(DemonstrationError, match="太短"):
+        demonstrate(
+            f"{site}/",
+            name="d",
+            inputs={"batch": "1"},
+            vault=vault,
+            headless=True,
+            on_page=person,
+        )
 
 
 def test_a_password_box_voids_the_recording(site: str, vault: EncryptedStorageStateVault) -> None:
@@ -246,6 +288,8 @@ def test_a_password_box_voids_the_recording(site: str, vault: EncryptedStorageSt
         '<input id="p" type="text" autocomplete="current-password">',
         '<input id="p" autocomplete="one-time-code" placeholder="6 digits">',
         '<input id="p" name="userPwd">',
+        '<input id="p" style="font-family:text-security-disc">',
+        "<label>校验码 <input id='p'></label>",
         '<label>动态口令 <input id="p"></label>',
         """<input id="p" type="password"><i id="eye" onclick="p.type='text'">eye</i>""",
         # Frameworks often put a new element there instead.
@@ -281,6 +325,7 @@ def test_a_secret_in_any_kind_of_box_voids_the_recording(box: str) -> None:
         press_bar(page, "到了，选表格")
         page.get_by_text("row1").click()
         press_bar(page, "只有一页")
+        press_bar(page, "没有，保存")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Secret)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -300,7 +345,8 @@ def test_a_secret_in_any_kind_of_box_voids_the_recording(box: str) -> None:
 
 
 def test_an_address_with_a_ticket_is_neither_kept_nor_repeated() -> None:
-    for url in (f"http://127.0.0.1:9/?ticket={SECRET}", f"http://127.0.0.1:9/?q={SECRET}"):
+    for name in ("ticket", "code", "q"):
+        url = f"http://127.0.0.1:9/?{name}={SECRET}"
         with pytest.raises(DemonstrationError) as caught:
             demonstrate(url, name="d", inputs={}, headless=True)
         assert SECRET not in "".join(traceback.format_exception(caught.value))

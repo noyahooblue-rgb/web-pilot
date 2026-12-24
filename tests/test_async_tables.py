@@ -139,6 +139,8 @@ QUERY = [step("q", "click", "#q"), step("e", "click", "#e")]
 def run_page(
     tmp_path: Path, rows: str, script: str, steps: list[dict[str, Any]], shell: str = SHELL
 ) -> RunResult:
+    asked: list[str] = []
+
     class Page(BaseHTTPRequestHandler):
         def log_message(self, *_: Any) -> None: ...
 
@@ -148,7 +150,9 @@ def run_page(
             code, body = 200, (shell % (rows, script)).encode()
             if parts.path == "/data":
                 time.sleep(float(query.get("d", ["0.1"])[0]))
-                code = 500 if "f" in query else 200
+                asked.append(self.path)
+                again = asked.count(self.path) > 1
+                code = 500 if "f" in query or ("once" in query and not again) else 200
                 body = json.dumps([f"p{query['p'][0]}{x}" for x in "ab"]).encode()
             self.send_response(code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -233,14 +237,141 @@ def test_what_may_be_incomplete_is_never_a_success(name: str, tmp_path: Path) ->
         ("", "setTimeout(() => load(0), 900)"),
         ("", "$('n').onclick = () => setTimeout(() => load(p + 1), 800); load(0)"),
         ("", "$('note').textContent = '共 6 条'; load(0)"),
-        # A failure is forgiven once the same address answers.
-        (OLD, "fetch('/data?p=0&f=1').finally(() => load(0))"),
+        # A failure is forgiven once the same request is answered.
+        (OLD, "load(0, '&once=1').catch(() => load(0, '&once=1'))"),
     ],
 )
 def test_slow_or_late_pages_are_read_in_full(rows: str, script: str, tmp_path: Path) -> None:
     result = run_page(tmp_path, rows, script, [READ])
     assert result.status == "passed", result.error
     assert [r["模块"] for r in result.outputs["rows"]] == ["p0a", "p0b", "p1a", "p1b", "p2a", "p2b"]
+
+
+NEW = "show(['NEW'])"
+ASK = f"fetch('/gw?op=list&v=V2').then(r => {{ if (r.ok) {NEW}; }})"
+
+#: What the page does on 查询 and on 展开, how the server answers op=list, and what is read.
+PROOFS: dict[str, tuple[str, str, str, list[str] | None]] = {
+    "the query answers": (ASK, "", "ok", ["NEW"]),
+    "the query answers late": (f"setTimeout(() => {ASK}, 900)", "", "ok", ["NEW"]),
+    "a counter fails, which says nothing about the list": (
+        f"fetch('/count'); {ASK}",
+        "",
+        "ok",
+        ["NEW"],
+    ),
+    "the query never goes out": ("", "", "ok", None),
+    "another operation of the same gateway answers": (ASK, "fetch('/gw?op=dict')", "500", None),
+    "the query for another version answers": (ASK.replace("V2", "V1"), "", "ok", None),
+    "a download follows a failed query": (ASK, "location.href = '/export'", "500", None),
+    "a download follows a query under way": (ASK, "location.href = '/export'", "slow", ["NEW"]),
+    "the page gives the query up": (
+        ASK.replace("V2'", "V2', {signal: AbortSignal.timeout(300)}"),
+        "",
+        "slow",
+        None,
+    ),
+    "the session has ended": (ASK, "", "login", None),
+    "the gateway answers with a page": (ASK, "", "html", None),
+    "a write is blocked, which may be the query": (
+        f"{ASK}; fetch('/gw?op=x', {{method: 'POST'}})",
+        "",
+        "ok",
+        None,
+    ),
+    "the last query fails after a good one": (f"{ASK}.then(() => {ASK})", "", "ok once", None),
+}
+
+
+@pytest.mark.parametrize("name", PROOFS)
+def test_the_table_is_read_only_after_its_query_answered(name: str, tmp_path: Path) -> None:
+    query, more, server_says, wanted = PROOFS[name]
+    script = f"""$('n').disabled = true;
+      $('q').onclick = () => {{ {query} }}; $('e').onclick = () => {{ {more} }};"""
+    asked: list[str] = []
+
+    class Page(BaseHTTPRequestHandler):
+        def log_message(self, *_: Any) -> None: ...
+
+        def do_GET(self) -> None:
+            code, kind, body = 200, "application/json", "{}"
+            head: dict[str, str] = {}
+            if self.path == "/":
+                kind, body = "text/html; charset=utf-8", SHELL % (OLD, script)
+            elif self.path == "/export":
+                kind, head = "text/csv", {"Content-Disposition": "attachment; filename=a.csv"}
+            elif self.path == "/count":
+                code = 500
+            elif self.path == "/login":
+                kind = "text/html"
+            elif "op=list" in self.path:
+                asked.append(self.path)
+                if server_says == "slow":
+                    time.sleep(1.5)
+                elif server_says == "login":
+                    code, head = 302, {"Location": "/login"}
+                elif server_says == "html":
+                    kind = "text/html"
+                elif server_says == "500" or (server_says == "ok once" and len(asked) > 1):
+                    code = 500
+            self.send_response(code)
+            for key, value in {"Content-Type": kind, **head}.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body.encode())))
+            self.end_headers()
+            try:
+                self.wfile.write(body.encode())
+            except OSError:
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        good = {"url": f"{base}/gw", "query": [["op", "list"], ["v", "{input.version}"]]}
+        proof = {"after": "q", "answers": [good | {"type": "application/json"}]}
+        flow = {
+            "name": "demo",
+            "version": 1,
+            "level": "readonly",
+            "sites": ["127.0.0.1"],
+            "inputs": {"version": "x"},
+            "outputs": {"rows": "{steps.rows.out}"},
+            "steps": [
+                {"id": "open", "intent": "x", "action": "goto", "url": base + "/"},
+                step("q", "click", "#q"),
+                step("e", "click", "#e"),
+                step("rows", "read_table", "#g", loaded_by=proof),
+            ],
+        }
+        result = run(validate_flow_data(flow), {"version": "V2"}, None, tmp_path, timeout_ms=3000)
+    finally:
+        server.shutdown()
+        server.server_close()
+    if wanted is None:
+        assert (result.status, result.reason) == ("failed", ReasonCode.INCOMPLETE), result.outputs
+        assert "V2" not in result.error and "V1" not in result.error  # no query strings
+    else:
+        assert result.status == "passed", result.error
+        assert [r["模块"] for r in result.outputs["rows"]] == wanted
+
+
+NO_PROOF = {"loaded_by": {"after": "open", "answers": []}}
+
+
+@pytest.mark.parametrize(
+    ("note", "status"), [("共 2 条", "passed"), ("共 4 条", "failed"), ("", "failed")]
+)
+def test_a_pager_that_does_nothing_needs_a_total(note: str, status: str, tmp_path: Path) -> None:
+    script = f"$('note').textContent = '{note}'; $('n').onclick = null; load(0)"
+    result = run_page(tmp_path, "", script, [READ | NO_PROOF])
+    assert result.status == status, (result.error, result.outputs)
+
+
+def test_a_placeholder_is_not_a_row(tmp_path: Path) -> None:
+    row = "<tr><td colspan='2'>暂无数据</td></tr>"
+    result = run_page(tmp_path, row, "$('n').disabled = true", [READ | NO_PROOF])
+    assert (result.status, result.reason) == ("failed", ReasonCode.INCOMPLETE)
 
 
 def test_a_page_that_does_not_load_is_not_taken_for_the_end(site: str, tmp_path: Path) -> None:

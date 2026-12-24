@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
-from playwright.sync_api import Locator, Page, Request, Response
+from playwright.sync_api import Frame, Locator, Page, Request, Response
+
+from web_pilot.load_proof import Answer, Evidence, is_for, media_type
+from web_pilot.net_guard import SAFE_METHODS, record_target
 
 #: No request in flight and none started for this long: the page has loaded what it wanted to.
 QUIET_SECONDS = 0.5
@@ -31,49 +36,115 @@ class IncompleteError(RuntimeError):
     """Rows are, or may be, missing."""
 
 
+@dataclass
+class Sent:
+    """One request for data and what became of it."""
+
+    request: Request
+    state: str = "open"  # open | ok | failed
+    type: str = ""
+    status: int = 0
+    done_at: float = 0.0
+
+    @property
+    def write(self) -> bool:
+        return self.request.method.upper() not in SAFE_METHODS
+
+    def address(self) -> str:
+        """For messages: neither query string nor body, they may hold secrets."""
+        return f"{self.request.method} {record_target(self.request.url)}"
+
+    def key(self) -> str:
+        body = hashlib.sha256(self.request.post_data_buffer or b"").hexdigest()
+        return f"{self.request.method} {self.request.url} {body}"
+
+
 class Traffic:
-    """The requests of one page."""
+    """The requests of one page, in the order in which they were sent."""
 
     def __init__(self, page: Page) -> None:
         self._page = page
         self._open: set[Request] = set()
         self._last = time.monotonic()
-        self.started = 0
-        #: Addresses that failed or were blocked and have not answered well since.
-        self.failed: set[str] = set()
+        self.log: list[Sent] = []
+        self._by_request: dict[Request, Sent] = {}
+        self._gone = 0  # what was sent before this position belongs to a document that is gone
+        self._marks: dict[str, int] = {}
         page.on("request", self._begin)
         page.on("requestfinished", self._end)
         page.on("requestfailed", self._lost)
         page.on("response", self._answer)
+        page.on("framenavigated", self._moved)
+
+    # ---- events ----
 
     def _begin(self, request: Request) -> None:
         if request.resource_type in _IGNORED:
             return
         self._last = time.monotonic()
-        if request.is_navigation_request() and request.frame == self._page.main_frame:
-            self.failed.clear()  # another document: nothing of the old one will show
-            self._open.clear()
         self._open.add(request)
         if request.resource_type in _DATA:
-            self.started += 1
+            sent = Sent(request)
+            self.log.append(sent)
+            self._by_request[request] = sent
+
+    def _answer(self, response: Response) -> None:
+        sent = self._by_request.get(response.request)
+        if sent is not None:
+            sent.status = response.status
+            sent.type = media_type(response.headers.get("content-type", ""))
 
     def _end(self, request: Request) -> None:
         self._last = time.monotonic()
         self._open.discard(request)
+        sent = self._by_request.get(request)
+        if sent is not None:
+            sent.done_at = self._last
+            if 300 <= sent.status < 400 and sent.status != 304:
+                sent.state = "moved"  # the next hop is a request of its own
+            else:
+                sent.state = "ok" if 200 <= sent.status < 400 else "failed"
 
     def _lost(self, request: Request) -> None:
-        self._end(request)
-        # ERR_ABORTED: the page itself gave it up, for a newer query or by moving on.
-        if request.resource_type in _DATA and "ERR_ABORTED" not in (request.failure or ""):
-            self.failed.add(_address(request))
+        """Blocked, broken off or given up by the page itself, e.g. after its own time limit."""
+        self._last = time.monotonic()
+        self._open.discard(request)
+        sent = self._by_request.get(request)
+        if sent is not None:
+            sent.state = "failed"
 
-    def _answer(self, response: Response) -> None:
-        if response.request.resource_type not in _DATA:
+    def _moved(self, frame: Frame) -> None:
+        """The address changed. Only a document that was really loaded ends the old one."""
+        if frame != self._page.main_frame:
             return
-        if response.status >= 400:
-            self.failed.add(_address(response.request))
-        else:
-            self.failed.discard(_address(response.request))
+        for at in range(len(self.log) - 1, self._gone - 1, -1):
+            request = self.log[at].request
+            if request.is_navigation_request() and request.frame == frame:
+                if request.url.split("#")[0] == frame.url.split("#")[0]:
+                    self._gone = at
+                    old = {s.request for s in self.log[:at]}
+                    self._open -= old
+                return
+
+    # ---- questions ----
+
+    def begin(self, step_id: str) -> None:
+        """A step is about to act on the page."""
+        self._marks[step_id] = len(self.log)
+        self.touch()
+
+    def mark(self, step_id: str) -> int:
+        return self._marks.get(step_id, len(self.log))
+
+    def failures(self) -> list[str]:
+        """Failed requests of this document that were not repeated successfully since."""
+        bad: dict[str, Sent] = {}
+        for sent in self.log[self._gone :]:
+            if sent.state == "failed":
+                bad[sent.key()] = sent
+            elif sent.state == "ok":
+                bad.pop(sent.key(), None)
+        return sorted({s.address() for s in bad.values()})
 
     def quiet(self) -> bool:
         return not self._open and time.monotonic() - self._last >= QUIET_SECONDS
@@ -96,62 +167,116 @@ class Traffic:
         """Start a new quiet period."""
         self._last = time.monotonic()
 
-    def settle(self, deadline: float) -> None:
-        """Until the page is quiet with everything it asked for, or an IncompleteError."""
-        self.wait(deadline, lambda: False)
-        if not self.quiet():
-            raise IncompleteError("the page is still loading")
-        if self.failed:
-            # What shows may be empty or left over from before the last action.
-            raise IncompleteError(
-                f"a request of the page failed or was blocked: {', '.join(sorted(self.failed))}"
-            )
 
+class Loaded:
+    """Whether what the table shows is the answer to the last query."""
 
-def _address(request: Request) -> str:
-    return f"{request.method} {request.url.split('?')[0]}"
+    def __init__(self, traffic: Traffic, evidence: Evidence | None) -> None:
+        self._traffic = traffic
+        self._answers = evidence.answers if evidence is not None else ()
+        self.strict = evidence is not None
+        self._since = traffic.mark(evidence.after) if evidence is not None else 0
+
+    def next_page(self) -> None:
+        self._since = len(self._traffic.log)
+        self._traffic.touch()
+
+    def _last(self, answer: Answer) -> Sent | None:
+        """The newest request of this kind: an older answer may belong to an older question."""
+        for sent in reversed(self._traffic.log[self._since :]):
+            if not sent.write and sent.state != "moved" and is_for(answer, sent.request.url):
+                return sent
+        return None
+
+    @staticmethod
+    def _good(answer: Answer, sent: Sent | None) -> bool:
+        return (
+            sent is not None
+            and sent.state == "ok"
+            and (sent.type == answer.type or (sent.status == 304 and not sent.type))
+        )
+
+    def missing(self) -> list[str]:
+        return [a.url for a in self._answers if not self._good(a, self._last(a))]
+
+    def again(self) -> bool:
+        """Since ``next_page``: one of the addresses answered."""
+        return any(self._good(a, self._last(a)) for a in self._answers)
+
+    def _broken(self) -> list[str]:
+        if not self._answers:
+            return self._traffic.failures()
+        since = self._traffic.log[self._since :]
+        # A failure elsewhere (a counter, a picture of the day) is not about this list. A blocked
+        # write may well be the query itself.
+        bad = [s for s in since if s.write and s.state == "failed"]
+        bad += [s for a in self._answers if (s := self._last(a)) and s.state == "failed"]
+        return sorted({s.address() for s in bad})
+
+    def settle(self, deadline: float, *, all_answers: bool = True) -> None:
+        """Until the page has loaded what it should, or an IncompleteError."""
+        while True:
+            missing = self.missing() if all_answers else []
+            if self._traffic.quiet() and not missing:
+                break
+            if broken := self._broken_for_good():
+                raise IncompleteError(f"a request failed or was blocked: {', '.join(broken)}")
+            if time.monotonic() >= deadline:
+                if missing:
+                    raise IncompleteError(f"no good answer from {', '.join(missing)}")
+                raise IncompleteError("the page is still loading")
+            self._traffic.pause()
+        if broken := self._broken():
+            raise IncompleteError(f"a request failed or was blocked: {', '.join(broken)}")
+
+    def _broken_for_good(self) -> list[str]:
+        # While the page is busy a failed request may still be repeated.
+        return self._broken() if self._traffic.quiet() else []
 
 
 def at_end(next_button: Locator) -> bool:
     return bool(next_button.evaluate(_AT_END_JS))
 
 
-def settled_rows(traffic: Traffic, read: Callable[[], Rows], timeout_s: float) -> Rows:
+def settled_rows(loaded: Loaded, traffic: Traffic, read: Callable[[], Rows], limit: float) -> Rows:
     """The rows of the page that is showing, once it has finished loading."""
-    deadline = time.monotonic() + timeout_s
-    traffic.settle(deadline)
+    deadline = time.monotonic() + limit
+    loaded.settle(deadline)
     while not (rows := read()):
         # No row can mean "none", "not yet" or "something went wrong", and nothing tells them apart.
         if time.monotonic() >= deadline:
             raise IncompleteError("the table has no rows")
         traffic.pause()
-        traffic.settle(deadline)
+        loaded.settle(deadline)
     return rows
 
 
 def rows_after_click(
+    loaded: Loaded,
     traffic: Traffic,
     click: Callable[[], Any],
     read: Callable[[], Rows],
     before: Rows,
     page_no: int,
-    timeout_s: float,
+    limit: float,
 ) -> Rows | None:
     """The rows of the next page; None when the button did nothing, which is how some pagers end."""
-    started = traffic.started
+    started = len(traffic.log)
+    loaded.next_page()
     click()
     clicked = time.monotonic()
-    deadline = clicked + timeout_s
+    deadline = clicked + limit
     traffic.touch()
-    traffic.settle(deadline)
+    loaded.settle(deadline, all_answers=False)
     while (rows := read()) == before or not rows:
         now = time.monotonic()
-        if rows and traffic.started == started and now - clicked >= min(PAGER_SECONDS, timeout_s):
+        idle = len(traffic.log) == started and not loaded.again()
+        if rows and idle and now - clicked >= min(PAGER_SECONDS, limit):
             return None
         if now >= deadline:
             raise IncompleteError(f"page {page_no} did not load")
         traffic.pause()
-        traffic.settle(deadline)
+        loaded.settle(deadline, all_answers=False)
     return rows
 
 

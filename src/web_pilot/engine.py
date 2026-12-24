@@ -41,6 +41,7 @@ from web_pilot.flow import (
 from web_pilot.hitl import detect_human_needed
 from web_pilot.live_page import (
     IncompleteError,
+    Loaded,
     Traffic,
     at_end,
     rows_after_click,
@@ -402,7 +403,9 @@ def _scrub_rows(rows: list[dict[str, str]], secrets: list[str]) -> list[dict[str
     ]
 
 
-def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
+def _read_table_rows(
+    page: Page, table_loc: Locator, *, strict: bool = False
+) -> list[dict[str, str]]:
     """Read a table with a single round trip."""
     data = table_loc.evaluate(_TABLE_JS)
     headers = [str(h).strip() for h in data["headers"]]
@@ -414,6 +417,8 @@ def _read_table_rows(page: Page, table_loc: Locator) -> list[dict[str, str]]:
         cells = [str(c).strip() for c in raw_cells]
         if headers and len(headers) == len(cells):
             rows_out.append(dict(zip(headers, cells, strict=False)))
+        elif strict:
+            raise IncompleteError("a row has not as many cells as the header")
         else:
             rows_out.append({f"col_{i}": v for i, v in enumerate(cells)})
     return rows_out
@@ -556,9 +561,7 @@ def run(
         in_login_step = [False]
         if flow.level == "readonly":
             # S4 network-level readonly fallback (shared implementation, see net_guard).
-            install_readonly_guard(
-                context, in_login_step, query_posts=flow.query_posts, inputs=run_inputs
-            )
+            install_readonly_guard(context, in_login_step)
             if policy_for(context) is None:
                 close_gated(context)
                 raise RuntimeError("network guard is not installed on the run's context")
@@ -792,8 +795,8 @@ def _execute_step(
             close_policy(context)
         return None
 
-    if step.action in {"click", "fill", "select", "check", "press"}:
-        traffic.touch()
+    if step.action in {"goto", "click", "fill", "select", "check", "press"}:
+        traffic.begin(step.id)
 
     try:
         if step.confirm == "human" and step.action not in {"click", "read_table"}:
@@ -1129,10 +1132,12 @@ def _execute_step(
                 table, _ = _resolve_locator(page, step.target)
                 if table is None:
                     raise IncompleteError("the table is gone")
-                return _read_table_rows(page, table)
+                return _read_table_rows(page, table, strict=loaded.strict)
 
+            evidence = step.loaded_by.filled(inputs) if step.loaded_by is not None else None
+            loaded = Loaded(traffic, evidence)
             wait_s = step_timeout / 1000.0
-            shown = settled_rows(traffic, _rows, wait_s)
+            shown = settled_rows(loaded, traffic, _rows, wait_s)
             all_rows = list(shown)
             table, _ = _resolve_locator(page, step.target)
             total = None if table is None else stated_total(table)
@@ -1173,7 +1178,9 @@ def _execute_step(
                         )
                 click = partial(next_loc.click, timeout=min(step_timeout, 2500))
                 try:
-                    more = rows_after_click(traffic, click, _rows, shown, page_no + 1, wait_s)
+                    more = rows_after_click(
+                        loaded, traffic, click, _rows, shown, page_no + 1, wait_s
+                    )
                 except IncompleteError:
                     raise
                 except Exception as exc:
@@ -1187,6 +1194,8 @@ def _execute_step(
                         f"read_table pagination navigated outside allowlist: {page.url}",
                     )
                 if more is None:
+                    if loaded.strict and total is None:
+                        raise IncompleteError("the next-page button did nothing")
                     break
                 shown, page_no = more, page_no + 1
                 all_rows.extend(shown)

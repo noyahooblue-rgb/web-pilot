@@ -11,7 +11,7 @@ from typing import Any
 import jsonschema
 import yaml
 
-from web_pilot.query_post import QueryPost, from_data
+from web_pilot.load_proof import Evidence, from_data
 
 # R1: default danger keywords (may be appended to, NEVER removed).
 DEFAULT_DANGER_KEYWORDS: tuple[str, ...] = (
@@ -47,17 +47,6 @@ VALID_ACTIONS: tuple[str, ...] = (
 )
 
 FLOW_JSON_SCHEMA: dict[str, Any] = {
-    "$defs": {
-        "pairs": {
-            "type": "array",
-            "items": {
-                "type": "array",
-                "items": {"type": "string"},
-                "minItems": 2,
-                "maxItems": 2,
-            },
-        }
-    },
     "type": "object",
     "required": ["name", "version", "level", "sites", "steps"],
     "additionalProperties": False,
@@ -80,20 +69,6 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
         },
         "login": {"type": ["string", "null"]},
         "login_path": {"type": "string"},
-        "query_posts": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["url"],
-                "additionalProperties": False,
-                "properties": {
-                    "url": {"type": "string", "minLength": 1},
-                    "query": {"$ref": "#/$defs/pairs"},
-                    "form": {"$ref": "#/$defs/pairs"},
-                    "json": {},
-                },
-            },
-        },
         "extra_danger_keywords": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
@@ -156,6 +131,35 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
                     },
                     "next": {"type": "array"},
                     "max_pages": {"type": "integer", "minimum": 1},
+                    "loaded_by": {
+                        "type": "object",
+                        "required": ["after", "answers"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "after": {"type": "string", "minLength": 1},
+                            "answers": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["url", "query", "type"],
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "url": {"type": "string", "minLength": 1},
+                                        "query": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "minItems": 2,
+                                                "maxItems": 2,
+                                            },
+                                        },
+                                        "type": {"type": "string"},
+                                    },
+                                },
+                            },
+                        },
+                    },
                     "confirm": {"type": "string", "enum": ["human", "none"]},
                     "retries": {"type": "integer", "minimum": 0},
                     "timeout_ms": {"type": "integer", "minimum": 100},
@@ -216,6 +220,7 @@ class FlowStep:
     expect: StepExpect | None = None
     next_target: tuple[LocatorCandidate, ...] = ()
     max_pages: int = 1
+    loaded_by: Evidence | None = None
     confirm: str = "none"
     retries: int = 0
     timeout_ms: int | None = None
@@ -232,7 +237,6 @@ class FlowDefinition:
     outputs: dict[str, str] = field(default_factory=dict)
     login: str | None = None
     login_path: str | None = None
-    query_posts: tuple[QueryPost, ...] = ()
     extra_danger_keywords: tuple[str, ...] = ()
     hitl_selectors: tuple[str, ...] = ()
     hitl_keywords: tuple[str, ...] = ()
@@ -297,7 +301,7 @@ def _validate_fast_path(level: str, steps: list[FlowStep]) -> None:
                     f"fast_path: step '{st.id}' must locate its target with CSS only",
                     step_id=st.id,
                 )
-            if st.next_target:
+            if st.next_target or st.loaded_by is not None:
                 raise FlowValidationError(
                     f"fast_path: step '{st.id}' paginates, which needs a browser", step_id=st.id
                 )
@@ -320,42 +324,6 @@ def _validate_login_path(path: str, danger_words: tuple[str, ...]) -> str:
     if hit is not None:
         raise FlowValidationError(f"login_path contains the danger word '{hit}'")
     return path
-
-
-def _validate_query_post(
-    raw: dict[str, Any],
-    sites: tuple[str, ...],
-    danger_words: tuple[str, ...],
-    inputs: dict[str, Any],
-) -> QueryPost:
-    """One request that a readonly flow may POST because a person confirmed that it only queries."""
-    try:
-        entry = from_data(raw)
-    except ValueError as exc:
-        raise FlowValidationError(str(exc)) from exc
-    url = entry.url
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.query or parts.fragment:
-        raise FlowValidationError(f"query_posts needs plain http(s) addresses without query: {url}")
-    if parts.username or parts.password or not _LOGIN_PATH_RE.match(parts.path):
-        raise FlowValidationError(f"query_posts has an address with an unusual form: {url}")
-    decoded = urllib.parse.unquote(parts.path)
-    if any(seg in {".", ".."} for seg in decoded.split("/")):
-        raise FlowValidationError("query_posts must not contain dot segments")
-    hit = matches_danger_keyword(decoded, danger_words)
-    if hit is not None:
-        raise FlowValidationError(f"query_posts address contains the danger word '{hit}': {url}")
-    from web_pilot.site_gate import is_site_allowed  # that module imports this one
-
-    if not is_site_allowed(url, sites):
-        raise FlowValidationError(f"query_posts address is not in sites: {url}")
-    word = entry.changing()
-    if word is not None:
-        raise FlowValidationError(f"query_posts names a changing operation ('{word}'): {url}")
-    unknown = entry.inputs() - set(inputs)
-    if unknown:
-        raise FlowValidationError(f"query_posts uses unknown inputs {sorted(unknown)}: {url}")
-    return entry
 
 
 def _parse_locators(raw: Any, step_id: str, field_name: str) -> tuple[LocatorCandidate, ...]:
@@ -451,13 +419,6 @@ def validate_flow_data(data: Any) -> FlowDefinition:
     login_path: str | None = None
     if "login_path" in data:
         login_path = _validate_login_path(str(data["login_path"]), danger_words)
-
-    query_posts = tuple(
-        _validate_query_post(raw, sites, danger_words, data.get("inputs") or {})
-        for raw in data.get("query_posts") or []
-    )
-    if query_posts and level != "readonly":
-        raise FlowValidationError("query_posts is for readonly flows only")
 
     defined_inputs = set(inputs.keys())
     seen_ids: set[str] = set()
@@ -573,6 +534,18 @@ def validate_flow_data(data: Any) -> FlowDefinition:
                             step_id=sid,
                         )
 
+        loaded_by: Evidence | None = None
+        if raw_step.get("loaded_by") is not None:
+            loaded_by = from_data(raw_step["loaded_by"])
+            if action != "read_table":
+                raise FlowValidationError("loaded_by is for read_table only", step_id=sid)
+            if loaded_by.after not in seen_ids:
+                raise FlowValidationError("loaded_by names no earlier step", step_id=sid)
+            if unknown := loaded_by.inputs() - set(inputs):
+                raise FlowValidationError(
+                    f"loaded_by uses unknown inputs {sorted(unknown)}", step_id=sid
+                )
+
         parsed_steps.append(
             FlowStep(
                 id=sid,
@@ -591,6 +564,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
                 expect=expect,
                 next_target=n_target,
                 max_pages=int(raw_step.get("max_pages", 1)),
+                loaded_by=loaded_by,
                 confirm=confirm,
                 retries=int(raw_step.get("retries", 0)),
                 timeout_ms=int(raw_step["timeout_ms"]) if raw_step.get("timeout_ms") else None,
@@ -621,7 +595,6 @@ def validate_flow_data(data: Any) -> FlowDefinition:
         outputs=outputs,
         login=str(data["login"]) if data.get("login") else None,
         login_path=login_path,
-        query_posts=query_posts,
         extra_danger_keywords=extra_danger,
         hitl_selectors=tuple(str(x) for x in (data.get("hitl_selectors") or [])),
         hitl_keywords=tuple(str(x) for x in (data.get("hitl_keywords") or [])),
@@ -691,6 +664,7 @@ def diff_flows(old_flow: FlowDefinition, new_flow: FlowDefinition) -> FlowDiff:
                     "expect",
                     "next_target",
                     "max_pages",
+                    "loaded_by",
                     "confirm",
                 )
                 if getattr(prev, fld) != getattr(s, fld)

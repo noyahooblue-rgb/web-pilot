@@ -10,10 +10,11 @@ WATCH_JS = r"""
   window.__wpInstalled = true;
   const top_ = window === window.top;
   let mode = 'walk';
+  let typed = [];
   let host = null;
   const sent = new WeakMap(); // field -> value already sent
 
-  const send = async event => { mode = await window.__wpEvent(event); draw(); };
+  const send = async event => { ({ mode, typed } = await window.__wpEvent(event)); draw(); };
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
   const shown = el => {
     const r = el.getBoundingClientRect();
@@ -87,7 +88,7 @@ WATCH_JS = r"""
   // A secret is not always typed into a password box: the box may show its text on demand, be a
   // text field drawn as dots, or be known by its purpose or name only.
   const secretBoxes = new WeakSet(), secretPlaces = new Set();
-  const SECRET = /密码|口令|验证码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp)\b/i;
+  const SECRET = /密码|口令|验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp)\b/i;
 
   function lookForSecrets(e) { // before the page reacts to the event, e.g. to "show password"
     const root = e.composedPath()[0].getRootNode?.() || document;
@@ -99,6 +100,7 @@ WATCH_JS = r"""
     return el.type === 'password' || secretBoxes.has(el) || secretPlaces.has(path(el))
       || /password|one-time-code|cc-/.test(el.autocomplete)
       || (getComputedStyle(el).webkitTextSecurity || 'none') !== 'none'
+      || /security|disc|dots|password/i.test(getComputedStyle(el).fontFamily)
       || [el.name, el.id, el.placeholder, el.title, el.getAttribute('aria-label'), fieldLabel(el)].some(t => SECRET.test(t || ''));
   }
 
@@ -204,7 +206,8 @@ WATCH_JS = r"""
     signin: ['请在这个窗口里登录，登录好以后点右边', ['登录好了', 'done']],
     walk: ['正在录制：照平时那样走到要读的列表', ['到了，选表格', 'table']],
     table: ['请点一下表格里的任意一行', ['还没到，继续走', 'walk']],
-    next: ['请点一下“下一页”按钮', ['只有一页', 'done']],
+    next: ['请点一下“下一页”按钮', ['只有一页', 'check']],
+    check: ['下面这些值会写进流程，别人也能看到。里面有没有密码？', ['没有，保存', 'done'], ['有，作废', 'secret']],
     done: ['好了，窗口会自动关闭'],
   };
 
@@ -221,13 +224,14 @@ WATCH_JS = r"""
       + 'background:#12325b;color:#fff;font:15px/1.4 "Microsoft YaHei",sans-serif;box-shadow:0 2px 12px #0006';
     const [text, ...buttons] = BAR[mode] || BAR.done;
     const span = document.createElement('span');
-    span.textContent = note || text;
+    span.style.cssText = 'white-space:pre-line;max-width:60vw';
+    span.textContent = [note || text, ...typed].join('\n');
     bar.append(span);
     for (const [title, next] of buttons) {
       const b = document.createElement('button');
       b.textContent = title;
       b.style.cssText = 'padding:6px 14px;border:0;border-radius:6px;background:#ffd166;color:#12325b;font:inherit;cursor:pointer';
-      b.onclick = () => send({ kind: 'mode', mode: next });
+      b.onclick = () => send(next === 'secret' ? { kind: 'secret' } : { kind: 'mode', mode: next });
       bar.append(b);
     }
     const move = document.createElement('button'); // it may cover what the person needs
