@@ -112,7 +112,7 @@ _WATCH_JS = r"""
   // A secret is not always typed into a password box: the box may show its text on demand, be a
   // text field drawn as dots, or be known by its purpose or name only.
   const secretBoxes = new WeakSet(), secretPlaces = new Set();
-  const SECRET = /密码|口令|密钥|秘钥|授权码|鉴权码|签名|凭[证据](?!编?号)|(access|api|app|private|session)[\s_-]?key|(access|session)[\s_-]?id|credential|jwt|验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp|ak|sk)\b/i;
+  const SECRET = /密码|口令|密钥|秘钥|授权码|鉴权码|签名|凭[证据](?!编?号)|(access|api|app|private|session)[\s_-]?key(?!word)|(access|session)[\s_-]?id|credential|jwt|验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp|ak|sk)\b/i;
 
   function lookForSecrets(e) { // before the page reacts to the event, e.g. to "show password"
     const root = e.composedPath()[0].getRootNode?.() || document;

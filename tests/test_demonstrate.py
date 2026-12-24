@@ -582,6 +582,7 @@ KEY = "FAKE9Xy2Zp8Qw4Mn7Vb3Rt6Kl1"
         ("备注", "", "FAKE!demo#words!only", False),
         ("备注", "", "FAKEonlyTwoDigits12", False),
         ("App ID", "appId", "10023", True),
+        ("应用", "appKeyword", "demo", True),
         ("凭证号", "", "10023", True),
         ("模块", "", "demo-order-service-api", True),
     ],
