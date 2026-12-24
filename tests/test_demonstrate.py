@@ -26,6 +26,8 @@ from web_pilot.demonstrate import (
 )
 from web_pilot.engine import ReasonCode, RunResult, run
 from web_pilot.flow import validate_flow_data
+from web_pilot.live_page import shown_address
+from web_pilot.sanitize import sanitize_error
 
 V1, V2 = "DEMO-APP_V01.1_B44", "DEMO-APP_V01.1_B45"
 SECRET = "FAKE-secret-1"
@@ -769,3 +771,27 @@ def test_a_dangerous_click_is_refused(site: str, vault: EncryptedStorageStateVau
 
     with pytest.raises(DemonstrationError, match="提交"):
         show(site, vault, person)
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        (
+            "https://a:b@demo.example.com/list/query?token=FAKE",
+            "https://demo.example.com/list/query",
+        ),
+        (
+            "https://demo.example.com/hook/eyJhbGciOiJub25l.FAKE/x",
+            "https://demo.example.com/hook/…/x",
+        ),
+        ("https://demo.example.com/%46AKE%46AKE%46AKE", "https://demo.example.com/…"),
+        ("https://demo.example.com/s;jsessionid=FAKE/x", "https://demo.example.com/s/x"),
+        ("https://demo.example.com/getReleaseOrderModules", None),
+        ("https://demo-host-0123456789.example.com:8443/", None),
+    ],
+)
+def test_a_message_shows_no_key_that_is_part_of_an_address(url: str, shown: str | None) -> None:
+    assert shown_address(url) == (shown or url)
+    # What an error says, as when a website sends the browser to its sign-in page with a ticket.
+    text = sanitize_error(f"redirected outside allowlist: {url} (x)")
+    assert text == f"redirected outside allowlist: {shown or url} (x)"

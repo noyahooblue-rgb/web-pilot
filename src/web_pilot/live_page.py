@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -23,6 +22,7 @@ from web_pilot.load_proof import (
 from web_pilot.net_guard import SAFE_METHODS, record_target
 from web_pilot.query_post import QueryPost, which
 from web_pilot.query_post import identity as query_identity
+from web_pilot.sanitize import public_address
 
 #: No request in flight and none started for this long: the page has loaded what it wanted to.
 QUIET_SECONDS = 0.5
@@ -54,8 +54,8 @@ class OtherVersionError(IncompleteError):
 
 
 def shown_address(url: str) -> str:
-    """For messages: no query string, and no ";jsessionid=..." in the path."""
-    return re.sub(r";[^/]*", "", record_target(url))
+    """For messages: no query string, no ";jsessionid=...", no part that looks like a token."""
+    return public_address(record_target(url))
 
 
 @dataclass

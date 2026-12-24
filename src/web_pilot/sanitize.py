@@ -18,6 +18,16 @@ _KV_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ADDRESS_RE = re.compile(r"https?://[^\s\"'<>|]+", re.IGNORECASE)
+
+
+def public_address(url: str) -> str:
+    """An address without account, query, fragment, or a path part that looks like a token."""
+    scheme, slashes, rest = re.split(r"[?#]", url, maxsplit=1)[0].partition("://")
+    host, *path = re.sub(r";[^/]*", "", rest).split("/")
+    shown = ["…" if len(p) >= 16 and re.search(r"\d|eyJ|%", p) else p for p in path]
+    return f"{scheme}{slashes}{'/'.join([host.rpartition('@')[2], *shown])}"
+
 
 def strip_absolute_paths(text: str) -> str:
     """Replace absolute Windows, UNC, and Unix filesystem paths with <PATH> (R6)."""
@@ -46,5 +56,6 @@ def scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:
 
 
 def sanitize_error(message: str, secrets: Iterable[str] = ()) -> str:
-    """Apply both secret scrubbing (R4) and absolute-path stripping (R6) to error strings."""
+    """Secret scrubbing (R4), of the addresses too, and absolute-path stripping (R6)."""
+    message = _ADDRESS_RE.sub(lambda found: public_address(found[0]), message)
     return strip_absolute_paths(scrub_secrets(message, secrets))
