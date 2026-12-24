@@ -133,17 +133,17 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
                     "max_pages": {"type": "integer", "minimum": 1},
                     "loaded_by": {
                         "type": "object",
-                        "required": ["after", "answers"],
+                        "required": ["answers"],
                         "additionalProperties": False,
                         "properties": {
-                            "after": {"type": "string", "minLength": 1},
                             "answers": {
                                 "type": "array",
                                 "items": {
                                     "type": "object",
-                                    "required": ["url", "query", "type"],
+                                    "required": ["after", "url", "query", "type"],
                                     "additionalProperties": False,
                                     "properties": {
+                                        "after": {"type": "string", "minLength": 1},
                                         "url": {"type": "string", "minLength": 1},
                                         "query": {
                                             "type": "array",
@@ -539,7 +539,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
             loaded_by = from_data(raw_step["loaded_by"])
             if action != "read_table":
                 raise FlowValidationError("loaded_by is for read_table only", step_id=sid)
-            if loaded_by.after not in seen_ids:
+            if not {a.after for a in loaded_by.answers} <= seen_ids:
                 raise FlowValidationError("loaded_by names no earlier step", step_id=sid)
             if unknown := loaded_by.inputs() - set(inputs):
                 raise FlowValidationError(

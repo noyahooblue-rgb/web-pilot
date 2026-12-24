@@ -1,23 +1,26 @@
 """Proof that a list was loaded: which answers the page got when a person walked to it.
 
-A page cannot say "these rows belong to your query". But the recording knows which addresses
-answered after the last action that loaded anything, and a replay reads the table only after the
-same ones have answered well again, for requests sent after that same action. Anything else (an old
-request, another operation of the same gateway, the sign-in page) does not count.
+A page cannot say "these rows belong to your query". But the recording knows which requests of the
+page were answered after each action, and a replay reads the table only after all of them, as many
+as there were, have been answered well again. A request of one of these addresses that failed voids
+the proof, whatever its query string was: it may be a part of the list.
 
-Address and query string are compared literally, except for the values of inputs and for numbers
-that differ from order to order. This opens nothing: what may be *sent* is decided elsewhere.
+Address and query string are compared literally, except for the values of inputs, for numbers that
+differ from order to order and for secrets, whose values are not kept. This opens nothing: what may
+be *sent* is decided elsewhere.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 NUMBER = "{number}"
+#: A value that is not written down: it is, or looks like, a secret.
+ANY = "{any}"
 _INPUT_RE = re.compile(r"\{input\.([A-Za-z0-9_]+)\}")
 _WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 _NUMBER_RE = re.compile(r"\d{1,20}", re.ASCII)
@@ -27,11 +30,15 @@ _CHOOSING = frozenset(
     "action method op oper operation func function service interface api cmd command type event "
     "biz task job handler code status state flag mode".split()
 )
-_PAGING = frozenset(
-    "page pageno pagenum pagenumber pageindex currentpage current pagesize size limit offset skip "
-    "start rows draw t ts timestamp random r".split()
+#: Different in every request, and without a meaning when the value is a long number.
+_CLOCK = frozenset("t ts timestamp random rand rnd r nocache".split())
+_SECRET_WORDS = frozenset(
+    "auth authorization code credential credentials jwt otp pin pwd sid sig sign signature".split()
 )
-#: An input shorter than this is not searched for inside longer texts.
+_SECRET_RE = re.compile(
+    "token|ticket|secret|passw|session|credential|jwt|(access|api|app|private|secret)key"
+)
+#: An input shorter than this is not searched for inside words.
 _LONG = 6
 
 
@@ -39,8 +46,30 @@ def chooses(key: str) -> bool:
     return any(w.lower() in _CHOOSING for w in _WORD_RE.findall(key))
 
 
-def distinctive(value: str) -> bool:
-    """Whether a text that equals this value can only mean the input ("B44", but not "1")."""
+def secret_name(key: str) -> bool:
+    """Whether a field of this name may let whoever has its value in."""
+    words = [w.lower() for w in _WORD_RE.findall(key)]
+    return bool(_SECRET_WORDS.intersection(words) or _SECRET_RE.search("".join(words)))
+
+
+def _made_up(value: str) -> bool:
+    """Looks like a key or a token: long, and letters and digits mixed."""
+    return bool(
+        len(value) >= 16
+        and re.fullmatch(r"[A-Za-z0-9+/=_.~-]+", value)
+        and re.search(r"[A-Za-z]", value)
+        and len(re.findall(r"\d", value)) >= 4
+    )
+
+
+def _whole(value: str) -> str:
+    """A pattern for a value; a short one counts only when it is not a part of a longer word."""
+    found = re.escape(value)
+    return found if len(value) >= _LONG else rf"(?<![A-Za-z0-9]){found}(?![A-Za-z0-9])"
+
+
+def _distinctive(value: str) -> bool:
+    """Whether this text can only mean the input ("B44", but not "1" or "8831")."""
     return len(value) >= _LONG or bool(
         len(value) >= 3 and re.search(r"[A-Za-z]", value) and re.search(r"\d", value)
     )
@@ -48,26 +77,45 @@ def distinctive(value: str) -> bool:
 
 def templated(text: str, inputs: Mapping[str, str]) -> str:
     """``text`` with the values of inputs replaced by ``{input.x}``, where that is beyond doubt."""
+    names = {value: key for key, value in inputs.items() if value and _distinctive(value)}
+    if not names:
+        return text
     # The longest first: one value may be a part of another.
-    for key, value in sorted(inputs.items(), key=lambda kv: -len(kv[1])):
-        if value and (len(value) >= _LONG or (text == value and distinctive(value))):
-            text = text.replace(value, f"{{input.{key}}}")
-    return text
+    values = sorted(names, key=len, reverse=True)
+    return re.sub("|".join(map(_whole, values)), lambda m: f"{{input.{names[m.group(0)]}}}", text)
+
+
+def left_over(text: str, inputs: Mapping[str, str]) -> str:
+    """The value of an input that ``text`` still has after :func:`templated`, or "".
+
+    Nobody can tell whether such a text changes with the order. Kept as it is, it would quietly
+    lead the next order to this one's list.
+    """
+    rest = _INPUT_RE.sub(" ", templated(text, inputs))
+    for value in inputs.values():
+        if value and any(re.search(_whole(value), t, re.IGNORECASE) for t in (rest, unquote(rest))):
+            return value
+    return ""
 
 
 @dataclass(frozen=True)
 class Answer:
+    after: str  # the step after which it was asked
     url: str  # origin + path
     query: tuple[tuple[str, str], ...]
     type: str  # "" when the answer did not say
 
     def as_data(self) -> dict[str, Any]:
-        return {"url": self.url, "query": [list(p) for p in self.query], "type": self.type}
+        query = [list(p) for p in self.query]
+        return {"after": self.after, "url": self.url, "query": query, "type": self.type}
+
+    def shown(self) -> str:
+        """For the person who checks that there is no secret in it."""
+        return self.url + ("?" if self.query else "") + "&".join(f"{k}={v}" for k, v in self.query)
 
 
 @dataclass(frozen=True)
 class Evidence:
-    after: str  # the step whose requests count
     answers: tuple[Answer, ...]
 
     def filled(self, inputs: Mapping[str, Any]) -> Evidence:
@@ -77,11 +125,10 @@ class Evidence:
             return _INPUT_RE.sub(lambda m: str(inputs.get(m.group(1), "\0")), text)
 
         return Evidence(
-            self.after,
             tuple(
-                Answer(fill(a.url), tuple((k, fill(v)) for k, v in a.query), a.type)
+                replace(a, url=fill(a.url), query=tuple((k, fill(v)) for k, v in a.query))
                 for a in self.answers
-            ),
+            )
         )
 
     def inputs(self) -> set[str]:
@@ -91,11 +138,15 @@ class Evidence:
 
 def from_data(data: Mapping[str, Any]) -> Evidence:
     return Evidence(
-        str(data["after"]),
         tuple(
-            Answer(str(a["url"]), tuple((str(k), str(v)) for k, v in a["query"]), str(a["type"]))
+            Answer(
+                str(a["after"]),
+                str(a["url"]),
+                tuple((str(k), str(v)) for k, v in a["query"]),
+                str(a["type"]),
+            )
             for a in data["answers"]
-        ),
+        )
     )
 
 
@@ -103,7 +154,7 @@ def media_type(header: str) -> str:
     return header.split(";")[0].strip().lower()
 
 
-def _split(url: str) -> tuple[str, tuple[tuple[str, str], ...]]:
+def split(url: str) -> tuple[str, tuple[tuple[str, str], ...]]:
     from web_pilot.net_guard import record_target  # that module imports flow, which imports this
 
     return unquote(record_target(url)), tuple(
@@ -111,30 +162,55 @@ def _split(url: str) -> tuple[str, tuple[tuple[str, str], ...]]:
     )
 
 
-def _open_number(key: str, value: str) -> bool:
-    if not _NUMBER_RE.fullmatch(value) and not re.fullmatch(r"0\.\d+", value, re.ASCII):
-        return False
-    words = _WORD_RE.findall(key)
-    return re.sub(r"[^a-z]", "", key.lower()) in _PAGING or (
-        not chooses(key) and (len(value) >= 4 or (bool(words) and words[-1].lower() == "id"))
+def _clock(key: str, value: str) -> bool:
+    name = re.sub(r"[^a-z]", "", key.lower())
+    return (key == "_" or name in _CLOCK) and bool(
+        re.fullmatch(r"\d{4,20}|0?\.\d+", value, re.ASCII)
     )
 
 
-def describe(url: str, content_type: str, inputs: Mapping[str, str]) -> Answer:
+def identity(url: str) -> str:
+    """The same for a request and its repetition, whose time stamp may differ."""
+    target, query = split(url)
+    return repr((target, [(k, "" if _clock(k, v) else v) for k, v in query]))
+
+
+def _open_number(key: str, value: str) -> bool:
+    if _clock(key, value):
+        return True
+    words = _WORD_RE.findall(key)
+    return bool(_NUMBER_RE.fullmatch(value)) and (
+        len(value) >= 4 or (bool(words) and words[-1].lower() == "id")
+    )
+
+
+def describe(after: str, url: str, content_type: str, inputs: Mapping[str, str]) -> Answer:
     """What a recording keeps of one good answer."""
-    target, query = _split(url)
+    target, query = split(url)
     origin, slash, path = target.partition("://")
     host, _, path = path.partition("/")
-    parts = [NUMBER if _NUMBER_RE.fullmatch(p) else templated(p, inputs) for p in path.split("/")]
+
+    def part(text: str) -> str:
+        kept = templated(text, inputs)
+        if kept != text or left_over(text, inputs):
+            return kept
+        if ";" in text or _made_up(text):
+            return ANY
+        return NUMBER if _NUMBER_RE.fullmatch(text) else text
 
     def value(key: str, text: str) -> str:
-        if chooses(key):
-            return text
+        if chooses(key):  # "code" may be a ticket as well as the name of an operation
+            return ANY if secret_name(key) and _made_up(text) else text
+        if secret_name(key):
+            return ANY
         kept = templated(text, inputs)
-        return NUMBER if kept == text and _open_number(key, text) else kept
+        if kept != text or left_over(text, inputs):
+            return kept
+        return NUMBER if _open_number(key, text) else ANY if _made_up(text) else text
 
     return Answer(
-        f"{origin}{slash}{host}/{'/'.join(parts)}",
+        after,
+        f"{origin}{slash}{host}/{'/'.join(map(part, path.split('/')))}",
         tuple((k, value(k, v)) for k, v in query),
         media_type(content_type),
     )
@@ -142,19 +218,41 @@ def describe(url: str, content_type: str, inputs: Mapping[str, str]) -> Answer:
 
 def _same(wanted: str, seen: str) -> bool:
     if wanted == NUMBER:
-        return bool(re.fullmatch(r"\d+(\.\d+)?", seen, re.ASCII))
-    return wanted == seen
+        return bool(re.fullmatch(r"\d*\.?\d+", seen, re.ASCII))
+    return wanted == seen or (wanted == ANY and bool(seen))
+
+
+def same_address(answer: Answer, url: str) -> bool:
+    """Whether ``url`` is the address of ``answer``, whatever the query strings are."""
+    wanted, got = answer.url.split("/"), split(url)[0].split("/")
+    return len(wanted) == len(got) and all(map(_same, wanted, got))
 
 
 def is_for(answer: Answer, url: str) -> bool:
     """Whether a request to ``url`` is the one of ``answer``, whose inputs are filled in."""
-    target, query = _split(url)
-    wanted, got = answer.url.split("/"), target.split("/")
+    query = split(url)[1]
     return (
-        len(wanted) == len(got)
-        and all(_same(w, g) for w, g in zip(wanted, got, strict=True))
+        same_address(answer, url)
         and len(answer.query) == len(query)
         and all(
             k == name and _same(w, v) for (k, w), (name, v) in zip(answer.query, query, strict=True)
         )
     )
+
+
+def unmatched(
+    answers: Sequence[Answer], count: int, fits: Callable[[Answer, int], bool]
+) -> list[Answer]:
+    """The answers left over when each of ``count`` requests stands for one of them at most."""
+    taken: dict[int, Answer] = {}
+
+    def place(answer: Answer, tried: set[int]) -> bool:
+        for i in range(count):
+            if i not in tried and fits(answer, i):
+                tried.add(i)
+                if i not in taken or place(taken[i], tried):
+                    taken[i] = answer
+                    return True
+        return False
+
+    return [a for a in answers if not place(a, set())]

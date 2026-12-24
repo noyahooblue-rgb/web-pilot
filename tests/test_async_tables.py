@@ -328,8 +328,12 @@ def test_the_table_is_read_only_after_its_query_answered(name: str, tmp_path: Pa
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         base = f"http://127.0.0.1:{server.server_port}"
-        good = {"url": f"{base}/gw", "query": [["op", "list"], ["v", "{input.version}"]]}
-        proof = {"after": "q", "answers": [good | {"type": "application/json"}]}
+        good = {
+            "after": "q",
+            "url": f"{base}/gw",
+            "query": [["op", "list"], ["v", "{input.version}"]],
+        }
+        proof = {"answers": [good | {"type": "application/json"}]}
         flow = {
             "name": "demo",
             "version": 1,
@@ -356,7 +360,7 @@ def test_the_table_is_read_only_after_its_query_answered(name: str, tmp_path: Pa
         assert [r["模块"] for r in result.outputs["rows"]] == wanted
 
 
-NO_PROOF = {"loaded_by": {"after": "open", "answers": []}}
+NO_PROOF = {"loaded_by": {"answers": []}}
 
 
 @pytest.mark.parametrize(
@@ -366,6 +370,21 @@ def test_a_pager_that_does_nothing_needs_a_total(note: str, status: str, tmp_pat
     script = f"$('note').textContent = '{note}'; $('n').onclick = null; load(0)"
     result = run_page(tmp_path, "", script, [READ | NO_PROOF])
     assert result.status == status, (result.error, result.outputs)
+
+
+TICK = "setInterval(() => { document.querySelector('td + td').textContent += '.'; }, 400);"
+
+
+def test_a_row_that_changes_by_itself_is_not_the_next_page(tmp_path: Path) -> None:
+    """The pager asks a second after the click; until then only a state in the table changes."""
+    script = f"{TICK} $('n').onclick = () => setTimeout(() => load(p + 1), 1000); load(0)"
+    result = run_page(tmp_path, "", script, [READ | NO_PROOF])
+    assert result.status == "passed", result.error
+    assert [r["模块"] for r in result.outputs["rows"]] == ["p0a", "p0b", "p1a", "p1b", "p2a", "p2b"]
+    # The same at the end of a pager that stays enabled: nothing tells whether that is a page.
+    script = f"{TICK} $('n').onclick = null; load(0)"
+    result = run_page(tmp_path, "", script, [READ | NO_PROOF])
+    assert (result.status, result.reason) == ("failed", ReasonCode.INCOMPLETE)
 
 
 def test_a_placeholder_is_not_a_row(tmp_path: Path) -> None:

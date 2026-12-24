@@ -1179,7 +1179,7 @@ def _execute_step(
                 click = partial(next_loc.click, timeout=min(step_timeout, 2500))
                 try:
                     more = rows_after_click(
-                        loaded, traffic, click, _rows, shown, page_no + 1, wait_s
+                        loaded, traffic, click, _rows, shown, page_no + 1, total, wait_s
                     )
                 except IncompleteError:
                     raise
@@ -1194,8 +1194,6 @@ def _execute_step(
                         f"read_table pagination navigated outside allowlist: {page.url}",
                     )
                 if more is None:
-                    if loaded.strict and total is None:
-                        raise IncompleteError("the next-page button did nothing")
                     break
                 shown, page_no = more, page_no + 1
                 all_rows.extend(shown)

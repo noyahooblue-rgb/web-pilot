@@ -13,11 +13,12 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import Browser, BrowserContext, Page, Request, sync_playwright
 
@@ -26,15 +27,18 @@ from web_pilot.demonstrate_js import WATCH_JS
 from web_pilot.engine import RunResult, _launch_chromium, run
 from web_pilot.flow import validate_flow_data
 from web_pilot.live_page import Sent, Traffic
-from web_pilot.load_proof import describe, templated
+from web_pilot.load_proof import (
+    Answer,
+    describe,
+    identity,
+    left_over,
+    secret_name,
+    split,
+    templated,
+)
 from web_pilot.net_guard import SAFE_METHODS, record_target
 
 MAX_PAGES = 100
-#: Parameters of an address that let whoever has them in.
-_TICKET_RE = re.compile(
-    r"ticket|token|session|secret|passw|^(sid|code|auth|sign|signature)$", re.IGNORECASE
-)
-
 #: Things a replay cannot do yet; the recording stops at once instead of failing later.
 UNSUPPORTED = {
     "password": "录制中填了密码框，这次录制作废。请先登录，再录制",
@@ -68,16 +72,20 @@ class _Session:
     acted: int = 0  # how many actions there were so far; a repeated one keeps its latest number
     picked_at: float = 0.0
     problem: str = ""
+    #: Called once the person has shown everything: what the flow will contain, line by line.
+    review: Callable[[], list[str]] = list
+    written: list[str] = field(default_factory=list)
 
     def handle(self, event: dict[str, Any]) -> dict[str, Any]:
         """One event of the page; the answer is what the page's bar shows next."""
+        before = self.mode
         self._take(event)
-        if self.mode == "check" and not self.typed():
-            self.mode = "done"
-        return {"mode": self.mode, "typed": self.typed() if self.mode == "check" else []}
-
-    def typed(self) -> list[str]:
-        return [f"{a['label']}：{a['value']}" for a in self.actions if a["kind"] == "fill"]
+        if self.mode == "check" and before != "check":
+            try:
+                self.written = self.review()
+            except DemonstrationError as exc:
+                self.problem, self.mode = str(exc), "done"
+        return {"mode": self.mode, "written": self.written if self.mode == "check" else []}
 
     def _take(self, event: dict[str, Any]) -> None:
         kind = str(event.get("kind"))
@@ -177,13 +185,14 @@ def demonstrate(
     wherever the person uses one of them, the flow refers to the input instead.
     """
     parts = urlsplit(url)
-    if any(_TICKET_RE.search(k) for k, _ in parse_qsl(parts.query, keep_blank_values=True)) or (
-        "jsessionid" in parts.path.lower()
-    ):
+    # The part behind "#" counts too: many pages keep their own address there.
+    fields = re.findall(r"([^?&#;/=]+)=", f"{parts.path}?{parts.query}#{parts.fragment}")
+    if parts.username or parts.password or any(secret_name(unquote(k)) for k in fields):
         raise DemonstrationError("起始网址里带着登录票据。请先登录，再换成不带票据的网址")
     session = _Session("walk")
     hosts: dict[str, None] = {}
     writes: dict[str, None] = {}
+    answers: list[Answer] = []
     after: list[int] = []  # for every request in the log, the action before it
 
     def requested(request: Request) -> None:
@@ -206,6 +215,15 @@ def demonstrate(
             def note(_request: Request) -> None:
                 after.extend([session.acted] * (len(traffic.log) - len(after)))
 
+            def review() -> list[str]:
+                nonlocal answers
+                sent = list(zip(after, traffic.log, strict=False))
+                sent = sent[len(traffic.log) - len(traffic.document()) :]
+                answers = _answers(session, sent, inputs)
+                typed = [f"{a['label']}：{a['value']}" for a in session.actions if "value" in a]
+                return [f"起始网址：{url}", *typed, *(f"请求：{a.shown()}" for a in answers)]
+
+            session.review = review
             page.on("request", note)
             context.on("request", requested)
             context.on("page", popped_up)
@@ -219,13 +237,12 @@ def demonstrate(
         raise DemonstrationError(session.problem)
     if session.table is None:
         raise DemonstrationError("还没有点选要读的表格")
-    loaded_by = _loaded_by(session, list(zip(after, traffic.log, strict=False)), inputs)
     flow = build_flow(
         url,
         name,
         inputs,
         session.actions,
-        session.table | {"loaded_by": loaded_by},
+        session.table | {"loaded_by": {"answers": [a.as_data() for a in answers]}},
         session.next_target,
         hosts,
     )
@@ -241,51 +258,96 @@ def demonstrate(
     )
 
 
-def _loaded_by(
+def _answers(
     session: _Session, log: list[tuple[int, Sent]], inputs: dict[str, str]
-) -> dict[str, Any]:
-    """What answered after the last action that loaded anything (see load_proof.py)."""
-    numbers = [0, *(a["no"] for a in session.actions)]
-    steps = ["open", *(f"s{i}" for i in range(1, len(numbers)))]
+) -> list[Answer]:
+    """What was answered in the page with the table, action by action (see load_proof.py)."""
     good = [(no, s) for no, s in log if s.state == "ok" and s.done_at <= session.picked_at]
-    if not good:
-        return {"after": steps[-1], "answers": []}
-    last = max(no for no, _ in good)
-    group = [s for no, s in good if no == last]
-    writes = sorted({s.address() for s in group if s.write})
+    writes = sorted({s.address() for _, s in good if s.write})
     if writes:
         raise DemonstrationError(
-            f"这个网页取清单时发出了 {'、'.join(writes)}。它可能就是查询，但助手目前不能放行，"
+            f"这个网页发出了 {'、'.join(writes)}。它可能就是查询，但助手目前不能放行，"
             "所以这个平台还不能录，请照常手工填写"
         )
-    answers = {describe(s.request.url, s.type, inputs): None for s in group}
-    # An action that was replaced by its repetition: count from the one before it.
-    after = max(i for i, no in enumerate(numbers) if no <= last)
-    return {"after": steps[after], "answers": [a.as_data() for a in answers]}
+    good = _without_half_typed(session, good)
+    numbers = [0, *(a["no"] for a in session.actions)]
+    # An action that was replaced by its repetition will not be done again.
+    lasting = {split(s.request.url)[0] for no, s in good if no in numbers}
+    good = [(no, s) for no, s in good if no in numbers or split(s.request.url)[0] not in lasting]
+    # The same request twice after one action is a page that keeps asking: once is enough then.
+    times = Counter((no, identity(s.request.url)) for no, s in good)
+    polled = {same for (_, same), n in times.items() if n > 1}
+    answers, seen = [], set()
+    for no, s in good:
+        same = identity(s.request.url)
+        if same in polled and same in seen:
+            continue
+        seen.add(same)
+        step = max(i for i, number in enumerate(numbers) if number <= no)
+        after = f"s{step}" if step else "open"
+        answers.append(describe(after, s.request.url, s.type, inputs))
+    return answers
+
+
+def _without_half_typed(session: _Session, good: list[tuple[int, Sent]]) -> list[tuple[int, Sent]]:
+    """Without the searches that a page made while the person was typing; a replay types at once."""
+    typed = {str(a["value"]) for a in session.actions if a["kind"] == "fill"}
+    asked = [split(s.request.url) for _, s in good]
+
+    def half(i: int) -> bool:
+        target, query = asked[i]
+        for later, full in asked[i + 1 :]:
+            if later == target and [k for k, _ in full] == [k for k, _ in query]:
+                other = [(v, w) for (_, v), (_, w) in zip(query, full, strict=True) if v != w]
+                if len(other) == 1 and other[0][1] in typed:
+                    if other[0][0] and other[0][1].startswith(other[0][0]):
+                        return True
+        return False
+
+    return [pair for i, pair in enumerate(good) if not half(i)]
+
+
+def _fixed(text: str, inputs: dict[str, str]) -> str:
+    """``text`` for the flow, with inputs in it; refused when it may belong to this order only."""
+    if value := left_over(text, inputs):
+        raise DemonstrationError(
+            f"“{text}”里有这张单的“{value}”，程序分不清它会不会随单变化。"
+            "请换一张值更长、更特别的单来录，或照常手工填写"
+        )
+    return templated(text, inputs)
 
 
 def _value(action: dict[str, Any], inputs: dict[str, str]) -> str:
     text = str(action["value"])
-    kept = templated(text, inputs)
-    if action["kind"] == "fill" and kept == text and text in inputs.values():
-        raise DemonstrationError(
-            f"填的“{text}”太短，分不清它是这张单的值还是固定的值。请换一张值更长的单来录"
-        )
-    return kept
+    # The value of a choice may be a number that says nothing; what the person saw says more.
+    shown = str(action.get("choice", ""))
+    if shown and _fixed(shown, inputs) != shown:
+        return templated(shown, inputs)
+    return _fixed(text, inputs)
+
+
+#: A place in the page is a number too, but not the value of an input.
+_PLACE_RE = re.compile(r":nth-child\(\d+\)")
 
 
 def _target(raw: list[dict[str, Any]], inputs: dict[str, str]) -> list[dict[str, Any]]:
     target = []
     for cand in raw:
         new = dict(cand)
-        if new["strategy"] != "css":
+        if new["strategy"] == "css":
+            rest = _PLACE_RE.sub("", str(new["value"]))
+            if left_over(rest, inputs) or templated(rest, inputs) != rest:
+                continue
+        else:
             for key in ("name", "value"):
                 if key in new:
-                    new[key] = templated(str(new[key]), inputs)
+                    new[key] = _fixed(str(new[key]), inputs)
         target.append(new)
     varying = [c for c in target if "{input." in f"{c.get('name', '')}{c.get('value', '')}"]
     # An element named after this order must be found by that name: its place in the page would
     # be another order's next time.
+    if not target:
+        raise DemonstrationError("有一步点的位置只能靠这张单的编号找到，换一张单会找错，不能录")
     return varying or target
 
 
@@ -299,7 +361,7 @@ def build_flow(
     hosts: Iterable[str],
 ) -> dict[str, Any]:
     steps: list[dict[str, Any]] = [
-        {"id": "open", "intent": "打开起始页", "action": "goto", "url": templated(url, inputs)}
+        {"id": "open", "intent": "打开起始页", "action": "goto", "url": _fixed(url, inputs)}
     ]
     verbs = {"click": "点击", "fill": "填写", "select": "选择", "press": "按键"}
     for no, action in enumerate(actions, start=1):
@@ -311,6 +373,11 @@ def build_flow(
             "action": kind,
             "target": _target(action["target"], inputs),
         }
+        if what != str(action.get("label", "")) and "{input." not in json.dumps(step["target"]):
+            raise DemonstrationError(
+                f"点的“{str(action['label'])[:40]}”是按它在网页上的位置记下的，换一张单会点错，"
+                "不能录。请改点只写着版本号的链接，或照常手工填写"
+            )
         if kind != "click":
             step["value"] = _value(action, inputs)
         steps.append(step)
@@ -318,11 +385,11 @@ def build_flow(
         "id": "rows",
         "intent": "读取表格",
         "action": "read_table",
-        "target": table["target"],
+        "target": _target(table["target"], inputs),
         "loaded_by": table["loaded_by"],
     }
     if next_target:
-        read |= {"next": next_target, "max_pages": MAX_PAGES}
+        read |= {"next": _target(next_target, inputs), "max_pages": MAX_PAGES}
     steps.append(read)
     return {
         "name": name,

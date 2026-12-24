@@ -10,11 +10,11 @@ WATCH_JS = r"""
   window.__wpInstalled = true;
   const top_ = window === window.top;
   let mode = 'walk';
-  let typed = [];
+  let written = [];
   let host = null;
   const sent = new WeakMap(); // field -> value already sent
 
-  const send = async event => { ({ mode, typed } = await window.__wpEvent(event)); draw(); };
+  const send = async event => { ({ mode, written } = await window.__wpEvent(event)); draw(); };
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
   const shown = el => {
     const r = el.getBoundingClientRect();
@@ -188,7 +188,7 @@ WATCH_JS = r"""
     const el = e.composedPath()[0];
     if (el.matches('select')) {
       if (el.multiple) return send({ kind: 'editor' });
-      send({ kind: 'select', value: el.value, ...describe(el) });
+      send({ kind: 'select', value: el.value, choice: clean(el.selectedOptions[0]?.text), ...describe(el) });
     } else flush(el);
   }, true);
 
@@ -207,7 +207,7 @@ WATCH_JS = r"""
     walk: ['正在录制：照平时那样走到要读的列表', ['到了，选表格', 'table']],
     table: ['请点一下表格里的任意一行', ['还没到，继续走', 'walk']],
     next: ['请点一下“下一页”按钮', ['只有一页', 'check']],
-    check: ['下面这些值会写进流程，别人也能看到。里面有没有密码？', ['没有，保存', 'done'], ['有，作废', 'secret']],
+    check: ['下面这些会写进流程，别人也能看到。里面有没有密码、口令？', ['没有，保存', 'done'], ['有，作废', 'secret']],
     done: ['好了，窗口会自动关闭'],
   };
 
@@ -224,8 +224,8 @@ WATCH_JS = r"""
       + 'background:#12325b;color:#fff;font:15px/1.4 "Microsoft YaHei",sans-serif;box-shadow:0 2px 12px #0006';
     const [text, ...buttons] = BAR[mode] || BAR.done;
     const span = document.createElement('span');
-    span.style.cssText = 'white-space:pre-line;max-width:60vw';
-    span.textContent = [note || text, ...typed].join('\n');
+    span.style.cssText = 'white-space:pre-line;max-width:60vw;max-height:50vh;overflow:auto;overflow-wrap:anywhere';
+    span.textContent = [note || text, ...written].join('\n');
     bar.append(span);
     for (const [title, next] of buttons) {
       const b = document.createElement('button');

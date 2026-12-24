@@ -24,7 +24,7 @@ from web_pilot.demonstrate import (
     sign_in,
     verify,
 )
-from web_pilot.engine import run
+from web_pilot.engine import ReasonCode, RunResult, run
 from web_pilot.flow import validate_flow_data
 
 V1, V2 = "DEMO-APP_V01.1_B44", "DEMO-APP_V01.1_B45"
@@ -214,8 +214,7 @@ def test_a_list_that_is_queried_with_post_is_refused_at_once(
     base = f"http://127.0.0.1:{server.server_port}"
 
     def person(page: Page) -> None:
-        type_and_pick(page, V2, V2)
-        press_bar(page, "没有，保存")
+        type_and_pick(page, V2, V2)  # ends the recording
 
     try:
         with pytest.raises(DemonstrationError, match="手工填写") as caught:
@@ -233,11 +232,11 @@ def test_the_recording_keeps_what_loaded_the_table(
     demo = show(site, vault, to_the_order, pick_the_table, nothing_secret)
     *steps, read = demo.flow["steps"]
     rows = {"url": f"{site}/api/rows", "query": [["p", "0"], ["o", "{input.version}"]]}
+    after = {"after": steps[-1]["id"]}  # the click on the version, which opened a new page
     assert read["loaded_by"] == {
-        "after": steps[-1]["id"],  # the click on the version
         "answers": [
-            {"url": f"{site}/order/{{input.version}}", "query": [], "type": "text/html"},
-            rows | {"type": "application/json"},
+            after | {"url": f"{site}/order/{{input.version}}", "query": [], "type": "text/html"},
+            after | rows | {"type": "application/json"},
         ],
     }
 
@@ -260,7 +259,7 @@ def test_an_input_that_is_too_short_to_tell_is_not_guessed(
         type_and_pick(page, "1", "OLD")
         press_bar(page, "没有，保存")
 
-    with pytest.raises(DemonstrationError, match="太短"):
+    with pytest.raises(DemonstrationError, match="分不清"):
         demonstrate(
             f"{site}/",
             name="d",
@@ -345,11 +344,203 @@ def test_a_secret_in_any_kind_of_box_voids_the_recording(box: str) -> None:
 
 
 def test_an_address_with_a_ticket_is_neither_kept_nor_repeated() -> None:
-    for name in ("ticket", "code", "q"):
-        url = f"http://127.0.0.1:9/?{name}={SECRET}"
+    for part in ("?ticket", "?code", "?accessKey", "#/home?token", "#token", ";jsessionid", "?q"):
+        url = f"http://127.0.0.1:9/{part}={SECRET}"
         with pytest.raises(DemonstrationError) as caught:
             demonstrate(url, name="d", inputs={}, headless=True)
         assert SECRET not in "".join(traceback.format_exception(caught.value))
+
+
+LIST = """<!doctype html><meta charset="utf-8"><table><thead><tr><th>A</th></tr></thead>
+<tbody id="t"><tr><td>OLD</td></tr></tbody></table><script>
+const show = a => t.innerHTML = a.map(m => `<tr><td>${m}</td></tr>`).join('');
+const get = (u, f = () => {}) =>
+  fetch(u).then(r => { if (!r.ok) throw 0; return r.json(); }).then(f);
+</script>"""
+Broken = Callable[[str], bool]
+
+
+def record_and_replay(
+    html: str,
+    act: Callable[[Page], None],
+    tmp_path: Path,
+    *,
+    path: str = "/",
+    inputs: dict[str, str] | None = None,
+    later: dict[str, str] | None = None,
+    broken: Broken = lambda _: False,
+    paged: bool = False,
+) -> tuple[Demonstration, RunResult, str]:
+    """Record on a small site, then replay after the server stopped answering ``broken`` paths."""
+    replaying = threading.Event()
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *_: Any) -> None: ...
+
+        def do_GET(self) -> None:
+            data = self.path.startswith("/api")
+            body, code = (LIST + html).encode(), 200
+            if data:
+                query = parse_qs(urlsplit(self.path).query)
+                body = json.dumps([f"NEW{query.get('v', [''])[0]}"]).encode()
+                code = 500 if replaying.is_set() and broken(self.path) else 200
+            self.send_response(code)
+            kind = "application/json" if data else "text/html; charset=utf-8"
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    bar: list[str] = []
+
+    def person(page: Page) -> None:
+        page.set_default_timeout(4000)
+        act(page)
+        page.wait_for_timeout(600)
+        press_bar(page, "到了，选表格")
+        page.locator("#t td").first.click()
+        if paged:
+            page.locator("#n").click()
+        else:
+            press_bar(page, "只有一页")
+        page.wait_for_timeout(200)
+        if page.get_by_role("button", name="没有，保存", exact=True).is_visible():
+            bar.append(page.get_by_text("下面这些会写进流程").inner_text())
+            press_bar(page, "没有，保存")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        demo = demonstrate(
+            f"http://127.0.0.1:{server.server_port}{path}",
+            name="d",
+            inputs=inputs or {},
+            headless=True,
+            on_page=person,
+        )
+        replaying.set()
+        flow = validate_flow_data(demo.flow)
+        result = run(flow, later or inputs or {}, None, tmp_path, timeout_ms=3500)
+        return demo, result, bar[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def ask(page: Page) -> None:
+    page.locator("#q").click()
+
+
+def ask_and_unfold(page: Page) -> None:
+    ask(page)
+    page.wait_for_timeout(400)
+    page.locator("#e").click()
+
+
+BUTTON = """<button id="q" onclick="%s">查</button>"""
+UNFOLD = """<button id="e" onclick="get('/api/dict')">展开</button>"""
+PARTS = """let a = []; for (const i of [2001, 2002])
+  get('/api/p?groupId=' + i, () => {a.push(i); show(a)})"""
+PAGED = """<button id="n">下一页</button><script>let k = 0; const load = i => {
+  t.innerHTML = ''; n.disabled = i == 2; const a = [];
+  for (const s of ['x', 'y'])
+    get(`/api/part?side=${s}&p=${i}`, () => { a.push(s + i); k = i; show(a); });
+}; load(0); n.onclick = () => load(k + 1);</script>"""
+
+
+@pytest.mark.parametrize(
+    ("html", "act", "broken", "paged"),
+    [
+        (BUTTON % "get('/api/list', show)" + UNFOLD, ask_and_unfold, "list", False),
+        (BUTTON % "get('/api/1001', show); get('/api/1002')", ask, "1001", False),
+        (BUTTON % PARTS, ask, "2001", False),
+        (PAGED, lambda _: None, "side=x&p=1", True),
+    ],
+    ids=["a later action", "the same shape", "one of two parts", "a part of the second page"],
+)
+def test_any_part_of_the_list_that_fails_is_noticed(
+    html: str, act: Callable[[Page], None], broken: str, paged: bool, tmp_path: Path
+) -> None:
+    good = record_and_replay(html, act, tmp_path / "good", paged=paged)[1]
+    assert good.status == "passed", good.error
+    bad = record_and_replay(html, act, tmp_path / "bad", paged=paged, broken=lambda p: broken in p)
+    assert (bad[1].status, bad[1].reason) == ("failed", ReasonCode.INCOMPLETE), bad[1].outputs
+
+
+SELECT = """<select id="q" onchange="get('/api/list?v=' + this.value, show)">
+<option value="0">-</option>%s</select>"""
+FROM_ADDRESS = """<script>
+get('/api/list?v=' + new URLSearchParams(location.search).get('batch'), show)</script>"""
+
+
+def links(*names: str) -> str:
+    return "".join(
+        f"""<a href="#" onclick="get('/api/list?v={n[-3:]}', show)">{n}</a> """ for n in names
+    )
+
+
+def choose(page: Page) -> None:
+    page.locator("#q").focus()
+    page.keyboard.press("ArrowDown")
+
+
+@pytest.mark.parametrize(
+    ("html", "act", "path", "value"),
+    [
+        (SELECT % "<option>2</option>", choose, "/", "2"),
+        (links("8831"), lambda p: p.get_by_text("8831").click(), "/", "8831"),
+        (links(V1.lower()), lambda p: p.get_by_text(V1.lower()).click(), "/", V1),
+        (FROM_ADDRESS, lambda _: None, "/?batch=2", "2"),
+        # Too long a text to find it by: only its place would be kept.
+        (links(f"{V1} {'x' * 90}"), lambda p: p.get_by_text(V1).click(), "/", V1),
+    ],
+    ids=["choice", "link", "other case", "address", "place"],
+)
+def test_what_may_belong_to_this_order_only_is_refused(
+    html: str, act: Callable[[Page], None], path: str, value: str, tmp_path: Path
+) -> None:
+    with pytest.raises(DemonstrationError, match="分不清|会点错"):
+        record_and_replay(html, act, tmp_path, path=path, inputs={"order": value})
+
+
+@pytest.mark.parametrize(
+    ("html", "act"),
+    [
+        (links("DEMO_B44", "DEMO_B45"), lambda p: p.get_by_text("DEMO_B44").click()),
+        # What the person sees is the batch; its value is a number of the website.
+        (SELECT % "<option value=B44>批次 B44</option><option value=B45>批次 B45</option>", choose),
+    ],
+    ids=["link", "choice"],
+)
+def test_the_next_order_gets_its_own_list(
+    html: str, act: Callable[[Page], None], tmp_path: Path
+) -> None:
+    now, then = {"batch": "B44"}, {"batch": "B45"}
+    result = record_and_replay(html, act, tmp_path, inputs=now, later=then)[1]
+    assert result.status == "passed", result.error
+    assert result.outputs["rows"] == [{"A": "NEWB45"}]
+
+
+def test_secrets_of_the_page_are_not_kept_and_the_rest_is_shown(tmp_path: Path) -> None:
+    query = f"get('/api/list?access_token={SECRET}&dept=demo', show)"
+    demo, result, bar = record_and_replay(BUTTON % query, ask, tmp_path, path="/?dept=demo")
+    assert result.status == "passed", result.error
+    assert SECRET not in yaml.safe_dump(demo.flow) and SECRET not in bar
+    assert "起始网址" in bar and "access_token={any}&dept=demo" in bar
+
+
+def test_searches_while_typing_and_polling_do_not_void_the_proof(tmp_path: Path) -> None:
+    html = """<input id="q" oninput="get('/api/list?v=' + this.value, show)">
+<script>setInterval(() => get('/api/state?_=' + Date.now()), 800)</script>"""
+
+    def person(page: Page) -> None:
+        page.locator("#q").click()
+        page.keyboard.type("B44", delay=150)
+
+    now, then = {"batch": "B44"}, {"batch": "B45"}
+    demo, result, _ = record_and_replay(html, person, tmp_path, inputs=now, later=then)
+    assert result.status == "passed", (result.error, demo.flow["steps"][-1])
+    assert result.outputs["rows"] == [{"A": "NEWB45"}]
 
 
 @pytest.mark.parametrize("where", ["iframe", "popup"])
@@ -373,6 +564,7 @@ def test_a_dangerous_click_is_refused(site: str, vault: EncryptedStorageStateVau
         page.goto(f"{site}/order/{V1}")
         page.get_by_text("B44-m0a", exact=True).wait_for()
         pick_the_table(page)
+        press_bar(page, "没有，保存")
 
     with pytest.raises(DemonstrationError, match="提交"):
         show(site, vault, person)
