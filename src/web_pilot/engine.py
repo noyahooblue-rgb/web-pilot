@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -38,6 +39,13 @@ from web_pilot.flow import (
     matches_danger_keyword,
 )
 from web_pilot.hitl import detect_human_needed
+from web_pilot.live_page import (
+    IncompleteError,
+    Traffic,
+    at_end,
+    rows_after_click,
+    settled_rows,
+)
 from web_pilot.net_guard import (
     BlockedRequest,
     arm_login,
@@ -122,6 +130,7 @@ class ReasonCode(StrEnum):
     TIMEOUT = "TIMEOUT"
     INVALID_FLOW = "INVALID_FLOW"
     CREDENTIAL_ERROR = "CREDENTIAL_ERROR"
+    INCOMPLETE = "INCOMPLETE"  # a list was read, but rows are or may be missing
 
 
 @dataclass
@@ -361,7 +370,8 @@ def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
 
 
 _TABLE_JS = """(table) => ({
-  headers: [...table.querySelectorAll('thead th')].map(e => e.innerText),
+  // a "gutter" is the header's filler above the scroll bar, not a column
+  headers: [...table.querySelectorAll('thead th:not(.gutter)')].map(e => e.innerText),
   rows: [...table.querySelectorAll('tbody tr')].map(
     tr => [...tr.querySelectorAll('td')].map(e => e.innerText)
   ),
@@ -535,6 +545,7 @@ def run(
 
         page: Page = context.new_page()
         page.set_default_timeout(timeout_ms)
+        traffic = Traffic(page)
 
         last_shot: list[str | None] = [None]
         try:
@@ -568,6 +579,7 @@ def run(
                             shot_mode=shot_mode,
                             is_last=step is steps_to_run[-1],
                             last_shot=last_shot,
+                            traffic=traffic,
                         )
                     finally:
                         in_login_step[0] = False
@@ -644,6 +656,7 @@ def _execute_step(
     *,
     page: Page,
     context: BrowserContext,
+    traffic: Traffic,
     flow: FlowDefinition,
     step: FlowStep,
     inputs: dict[str, Any],
@@ -721,6 +734,18 @@ def _execute_step(
             error=sanitize_error(error, secrets) if error else "",
             output=out_val,
         )
+
+    def _find(candidates: tuple[LocatorCandidate, ...]) -> tuple[Locator | None, int]:
+        """Like _resolve_locator, but gives a page that is still loading the time to show it."""
+        found: tuple[Locator | None, int] = (None, -1)
+
+        def there() -> bool:
+            nonlocal found
+            found = _resolve_locator(page, candidates)
+            return found[0] is not None
+
+        traffic.wait(time.monotonic() + step_timeout / 1000.0, there)
+        return found
 
     def _stop_if_human_needed() -> StepEvidence | None:
         """Second factor, captcha or QR code on the page we just reached: stop (or hand over)."""
@@ -950,7 +975,7 @@ def _execute_step(
                     vault.save(dict(context.storage_state()), now=ts)
 
         elif step.action == "click":
-            loc, idx = _resolve_locator(page, step.target)
+            loc, idx = _find(step.target)
             if loc is None:
                 return _finish("failed", ReasonCode.PAGE_CHANGED, "click target not found")
             if idx > 0:
@@ -1007,7 +1032,7 @@ def _execute_step(
                 return stopped
 
         elif step.action == "fill":
-            loc, idx = _resolve_locator(page, step.target)
+            loc, idx = _find(step.target)
             if loc is None:
                 return _finish("failed", ReasonCode.PAGE_CHANGED, "fill target not found")
             if idx > 0:
@@ -1018,7 +1043,7 @@ def _execute_step(
             loc.fill(val, timeout=step_timeout)
 
         elif step.action == "select":
-            loc, idx = _resolve_locator(page, step.target)
+            loc, idx = _find(step.target)
             if loc is None:
                 return _finish("failed", ReasonCode.PAGE_CHANGED, "select target not found")
             if idx > 0:
@@ -1029,7 +1054,7 @@ def _execute_step(
             loc.select_option(val, timeout=step_timeout)
 
         elif step.action == "check":
-            loc, idx = _resolve_locator(page, step.target)
+            loc, idx = _find(step.target)
             if loc is None:
                 return _finish("failed", ReasonCode.PAGE_CHANGED, "checkbox target not found")
             if idx > 0:
@@ -1037,7 +1062,7 @@ def _execute_step(
             loc.check(timeout=step_timeout)
 
         elif step.action == "press":
-            loc, idx = _resolve_locator(page, step.target)
+            loc, idx = _find(step.target)
             if loc is None:
                 return _finish("failed", ReasonCode.PAGE_CHANGED, "press target not found")
             if idx > 0:
@@ -1058,7 +1083,7 @@ def _execute_step(
                     degraded, degraded_idx = True, idx
 
         elif step.action == "read_text":
-            loc, idx = _resolve_locator(page, step.target)
+            loc, idx = _find(step.target)
             if loc is None:
                 return _finish("failed", ReasonCode.PAGE_CHANGED, "read_text target not found")
             if idx > 0:
@@ -1066,19 +1091,26 @@ def _execute_step(
             step_output = scrub_secrets(str(loc.inner_text(timeout=step_timeout)).strip(), secrets)
 
         elif step.action == "read_table":
-            all_rows: list[dict[str, str]] = []
-            for page_idx in range(step.max_pages):
-                loc, idx = _resolve_locator(page, step.target)
-                if loc is None:
-                    return _finish("failed", ReasonCode.PAGE_CHANGED, "read_table target not found")
-                if idx > 0:
-                    degraded, degraded_idx = True, idx
-                all_rows.extend(_scrub_rows(_read_table_rows(page, loc), secrets))
-                if page_idx + 1 >= step.max_pages or not step.next_target:
-                    break
+            loc, idx = _find(step.target)
+            if loc is None:
+                return _finish("failed", ReasonCode.PAGE_CHANGED, "read_table target not found")
+            if idx > 0:
+                degraded, degraded_idx = True, idx
+
+            def _rows() -> list[dict[str, str]]:
+                table, _ = _resolve_locator(page, step.target)
+                return [] if table is None else _read_table_rows(page, table)
+
+            wait_s = step_timeout / 1000.0
+            shown = settled_rows(traffic, _rows, wait_s)
+            all_rows = _scrub_rows(shown, secrets)
+            page_no = 1
+            while step.next_target:
                 next_loc, _ = _resolve_locator(page, step.next_target)
-                if next_loc is None:
+                if next_loc is None or at_end(next_loc):
                     break
+                if page_no >= step.max_pages:
+                    raise IncompleteError(f"there are more than {step.max_pages} pages")
                 # M4: read_table pagination button must pass the same danger-element guard
                 next_hit = _check_danger_element(next_loc, step.next_target, flow.danger_keywords)
                 if next_hit is not None:
@@ -1103,19 +1135,25 @@ def _execute_step(
                             ReasonCode.DANGER_BLOCKED,
                             f"human rejected confirmation for read_table next '{step.id}'",
                         )
+                click = partial(next_loc.click, timeout=min(step_timeout, 2500))
                 try:
-                    next_loc.click(timeout=min(step_timeout, 2500))
+                    more = rows_after_click(traffic, click, _rows, shown, page_no + 1, wait_s)
+                except IncompleteError:
+                    raise
                 except Exception as exc:
                     return _finish(
                         "failed", ReasonCode.PAGE_CHANGED, f"next page click blocked: {exc}"
                     )
-                page.wait_for_load_state("domcontentloaded", timeout=step_timeout)
                 if not _is_site_allowed(page.url, flow.sites):
                     return _finish(
                         "blocked",
                         ReasonCode.SITE_BLOCKED,
                         f"read_table pagination navigated outside allowlist: {page.url}",
                     )
+                if more is None:
+                    break
+                shown, page_no = more, page_no + 1
+                all_rows.extend(_scrub_rows(shown, secrets))
             step_output = all_rows
 
         elif step.action == "download":
@@ -1159,5 +1197,7 @@ def _execute_step(
 
     except CredentialError as exc:
         return _finish("failed", ReasonCode.CREDENTIAL_ERROR, str(exc))
+    except IncompleteError as exc:
+        return _finish("failed", ReasonCode.INCOMPLETE, str(exc))
     except Exception as exc:
         return _finish("failed", ReasonCode.PAGE_CHANGED, str(exc))
