@@ -786,6 +786,11 @@ def test_a_dangerous_click_is_refused(site: str, vault: EncryptedStorageStateVau
         ),
         ("https://demo.example.com/%46AKE%46AKE%46AKE", "https://demo.example.com/…"),
         ("https://demo.example.com/s;jsessionid=FAKE/x", "https://demo.example.com/s/x"),
+        (
+            "https://demo.example.com/login?service=a|b&ticket=FAKE",
+            "https://demo.example.com/login",
+        ),
+        ("https://demo.example.com/#/a'b?ticket=FAKE", "https://demo.example.com/"),
         ("https://demo.example.com/getReleaseOrderModules", None),
         ("https://demo-host-0123456789.example.com:8443/", None),
     ],
