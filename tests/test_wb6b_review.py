@@ -267,7 +267,13 @@ def test_ambiguous_framing_is_400_and_never_forwarded(
     assert reached == []
 
 
-@pytest.mark.parametrize("size_line", [b"zz\r\n", b"\r\n", b"4;x=\xff\xff\r\n" + b"9" * 70000])
+@pytest.mark.parametrize(
+    "size_line",
+    [b"zz\r\n", b"\r\n", b"4;x=\xff\xff\r\n" + b"9" * 70000],
+    # Explicit ids: the default id of the 70 000-byte case does not fit in a Windows environment
+    # variable (PYTEST_CURRENT_TEST, 32 767 characters) and pytest 9 fails before the test runs.
+    ids=["non-hex", "empty", "overlong"],
+)
 def test_a_broken_chunk_size_is_400(upstream: _RawUpstream, size_line: bytes) -> None:
     status, reached = _post(
         upstream, "Transfer-Encoding: chunked\r\n", size_line + b"abcd\r\n0\r\n\r\n"
