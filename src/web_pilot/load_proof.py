@@ -52,7 +52,7 @@ def secret_name(key: str) -> bool:
     return bool(_SECRET_WORDS.intersection(words) or _SECRET_RE.search("".join(words)))
 
 
-def _made_up(value: str) -> bool:
+def made_up(value: str) -> bool:
     """Looks like a key or a token: long, and letters and digits mixed."""
     return bool(
         len(value) >= 16
@@ -194,19 +194,19 @@ def describe(after: str, url: str, content_type: str, inputs: Mapping[str, str])
         kept = templated(text, inputs)
         if kept != text or left_over(text, inputs):
             return kept
-        if ";" in text or _made_up(text):
+        if ";" in text or made_up(text):
             return ANY
         return NUMBER if _NUMBER_RE.fullmatch(text) else text
 
     def value(key: str, text: str) -> str:
         if chooses(key):  # "code" may be a ticket as well as the name of an operation
-            return ANY if secret_name(key) and _made_up(text) else text
+            return ANY if secret_name(key) and made_up(text) else text
         if secret_name(key):
             return ANY
         kept = templated(text, inputs)
         if kept != text or left_over(text, inputs):
             return kept
-        return NUMBER if _open_number(key, text) else ANY if _made_up(text) else text
+        return NUMBER if _open_number(key, text) else ANY if made_up(text) else text
 
     return Answer(
         after,

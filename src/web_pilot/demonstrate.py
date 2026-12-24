@@ -34,6 +34,7 @@ from web_pilot.load_proof import (
     describe,
     identity,
     left_over,
+    made_up,
     secret_name,
     split,
     templated,
@@ -429,7 +430,13 @@ def _value(action: dict[str, Any], inputs: dict[str, str]) -> str:
     shown = str(action.get("choice", ""))
     if shown and _fixed(shown, inputs) != shown:
         return templated(shown, inputs)
-    return _fixed(text, inputs)
+    kept = _fixed(text, inputs)
+    if action["kind"] == "fill" and made_up(kept):
+        raise DemonstrationError(
+            f"“{str(action.get('label', ''))[:40]}”里填的内容像密钥，不能写进流程，这次录制作废。"
+            "如果是单号或日期这类每张单不同的内容，也不能录，请照常手工填写"
+        )
+    return kept
 
 
 #: A place in the page is a number too, but not the value of an input.

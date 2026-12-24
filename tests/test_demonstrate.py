@@ -416,6 +416,8 @@ def record_and_replay(
         page.set_default_timeout(4000)
         act(page)
         page.wait_for_timeout(600)
+        if page.get_by_text("窗口会自动关闭").is_visible():
+            return  # the recording ended itself
         press_bar(page, "到了，选表格")
         page.locator("#t td").first.click()
         if page.get_by_text("网页还在加载").is_visible():
@@ -536,6 +538,47 @@ n.onclick = () => setTimeout(() => get('/api/list?page=' + (k + 1), next), SLOW)
         assert pages == ["p0", "p1", "p2"], result.error
     else:
         assert pages == ["p0", "p1"] or result.reason == ReasonCode.INCOMPLETE, pages
+
+
+@pytest.mark.parametrize("second", [["b"], ["a", "b"], ["c"]])
+def test_a_row_that_comes_again_on_the_next_page_hides_another(
+    second: list[str], tmp_path: Path
+) -> None:
+    """A new row pushed the list on by one, so the total still fits."""
+    html = """<p>共 %d 条</p><button id="n">下一页</button><script>show(['a', 'b']);
+n.onclick = () => get('/api/list?page=1', () => { n.disabled = true; show(%s); });</script>"""
+    html = html % (2 + len(second), json.dumps(second))
+    result = record_and_replay(html, lambda _: None, tmp_path, paged=True)[1]
+    if second == ["c"]:
+        assert [r["A"] for r in result.outputs["rows"]] == ["a", "b", "c"], result.error
+    else:
+        assert (result.status, result.reason) == ("failed", ReasonCode.INCOMPLETE), result.outputs
+
+
+@pytest.mark.parametrize("label", ["AccessKey", "API key", "应用密钥", "备注"])
+def test_a_key_in_an_ordinary_box_is_never_kept(label: str, tmp_path: Path) -> None:
+    key = "FAKE9Xy2Zp8Qw4Mn7Vb3Rt6Kl1"
+
+    def person(page: Page) -> None:
+        page.locator("#k").click()
+        page.keyboard.type(key)
+        page.keyboard.press("Tab")
+
+    html = f"<label>{label} <input id=k></label>"
+    with pytest.raises(DemonstrationError, match="密码框|像密钥") as caught:
+        record_and_replay(html, person, tmp_path)
+    assert key not in "".join(traceback.format_exception(caught.value))
+
+
+def test_a_notice_above_the_table_does_not_hide_it(tmp_path: Path) -> None:
+    html = """<script>const box = document.createElement('div'); box.className = 'demo-table';
+box.append(document.querySelector('table')); document.body.append(box);
+get('/api/list', a => { show(a);
+  if ('DEMO_B44'.endsWith('5')) document.body.prepend(document.createElement('div')); });
+</script>"""
+    path = "/?v=DEMO_B44"
+    result = record_and_replay(html, lambda _: None, tmp_path, path=path, inputs=NOW, later=THEN)[1]
+    assert result.status == "passed", result.error
 
 
 def test_a_late_state_is_not_the_next_page_of_a_list_in_the_document(tmp_path: Path) -> None:

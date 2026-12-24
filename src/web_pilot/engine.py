@@ -1223,6 +1223,9 @@ def _execute_step(
                     )
                 if more is None:
                     break
+                # The list moved while it was paged through: this row pushed another one out.
+                if loaded.strict and any(row in all_rows for row in more):
+                    raise IncompleteError(f"page {page_no + 1} repeats a row of an earlier page")
                 shown, page_no = more, page_no + 1
                 all_rows.extend(shown)
             if total is not None and total != len(all_rows):

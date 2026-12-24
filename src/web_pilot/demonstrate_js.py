@@ -112,7 +112,7 @@ _WATCH_JS = r"""
   // A secret is not always typed into a password box: the box may show its text on demand, be a
   // text field drawn as dots, or be known by its purpose or name only.
   const secretBoxes = new WeakSet(), secretPlaces = new Set();
-  const SECRET = /密码|口令|验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp)\b/i;
+  const SECRET = /密码|口令|密钥|秘钥|凭证|凭据|(access|api|app|private|session)[\s_-]?(key|id)\b|credential|jwt|验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp)\b/i;
 
   function lookForSecrets(e) { // before the page reacts to the event, e.g. to "show password"
     const root = e.composedPath()[0].getRootNode?.() || document;
@@ -151,6 +151,14 @@ _WATCH_JS = r"""
     return false;
   }
 
+  // A table or title without an id of its own: by its kind, while it is the only one. A notice
+  // above it would change its place.
+  function kind(el) {
+    const tag = el.tagName.toLowerCase(), name = [...el.classList].find(stable);
+    return [name && `${tag}.${CSS.escape(name)}`, /^(table|h[1-3])$/.test(tag) && tag]
+      .filter(v => v && one(v)).map(value => ({ strategy: 'css', value }));
+  }
+
   function grid(from) {
     for (let e = from; e && e !== document.body; e = e.parentElement) {
       const headers = [...e.querySelectorAll('thead th:not(.gutter)')];
@@ -159,7 +167,7 @@ _WATCH_JS = r"""
       const names = headers.map(h => h.innerText.trim());
       const cells = rows.map(r => [...r.querySelectorAll('td')].map(c => c.innerText.trim()));
       if (cells.some(c => c.length !== names.length)) return null;
-      const target = attributes(e);
+      const target = [...attributes(e), ...kind(e)];
       target.push({ strategy: 'css', value: path(e) });
       return { table: e, headers: names, target, rows: cells.map(c => Object.fromEntries(names.map((n, i) => [n, c[i]]))) };
     }
@@ -231,7 +239,7 @@ _WATCH_JS = r"""
       return draw('输入框和下拉选项里的不算，请点网页查出来的版本号');
     if (spot.closest(ROW)) return draw('别的列表里的不算，请点标题，或要读的表格里的版本号');
     if (echo(spot)) return draw('这一处在网站回答之前就写着版本号，只是照抄你填的内容，不能用来核对，请换一处');
-    send({ kind: 'shows', at: path(spot), text: clean(spot.innerText), ...about });
+    send({ kind: 'shows', at: stable(spot.id) ? path(spot) : kind(spot)[0]?.value || path(spot), text: clean(spot.innerText), ...about });
   }
 
   function pick(e) {
