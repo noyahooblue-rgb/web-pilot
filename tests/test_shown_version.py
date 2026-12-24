@@ -365,9 +365,10 @@ def test_which_words_are_versions() -> None:
         "v2.3.1 2026-12-24 DEMO-APP",
         f"{NEW}{OTHER}",
         NEW + ".",
+        f"1{V}47",  # the number of the row, and what is beside it
     ]
     found, others = named_versions(lines, {"version": NEW, "batch": "b1"})
-    assert found == {"version"} and others == [OTHER, NEW + OTHER]
+    assert found == {"version"} and others == [OTHER, NEW + OTHER, V + "47"]
     assert written_as(f"单 {NEW}Y", {"a": NEW, "y": NEW + "Y"}) == ("y", "单 {input.y}")
     assert written_as(f"{NEW} {NEW}", {"a": NEW}) is None
 

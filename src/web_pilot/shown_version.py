@@ -141,7 +141,9 @@ def _like(value: str) -> str:
             parts.append("[0-9]+")
         else:
             parts.append("[_.-]" if part in "_.-" else re.escape(part))
-    return rf"(?<![A-Za-z0-9]){''.join(parts)}[{_WORD}]*"
+    # A number may stand right before it on the page, such as the one of its row.
+    before = "A-Za-z" if value[:1].isalpha() else "A-Za-z0-9"
+    return rf"(?<![{before}]){''.join(parts)}[{_WORD}]*"
 
 
 def named_versions(lines: Iterable[str], versions: Mapping[str, str]) -> tuple[set[str], list[str]]:

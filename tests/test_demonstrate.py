@@ -538,6 +538,17 @@ n.onclick = () => setTimeout(() => get('/api/list?page=' + (k + 1), next), SLOW)
         assert pages == ["p0", "p1"] or result.reason == ReasonCode.INCOMPLETE, pages
 
 
+def test_a_late_state_is_not_the_next_page_of_a_list_in_the_document(tmp_path: Path) -> None:
+    """Nothing says which address the next page has, and no total tells the end."""
+    html = """<button id="n">下一页</button><script>let k = 0, c = 0;
+const draw = () => show([`p${k} ${c}`]); draw();
+const next = () => { k++; n.disabled = true; draw(); };
+n.onclick = () => { setTimeout(() => get('/api/state', () => { c++; draw(); }), 900);
+  setTimeout(() => get('/api/list?page=1', next), 2200); };</script>"""
+    result = record_and_replay(html, lambda _: None, tmp_path, paged=True)[1]
+    assert (result.status, result.reason) == ("failed", ReasonCode.INCOMPLETE), result.outputs
+
+
 SELECT = """<select id="q" onchange="get('/api/list?v=' + this.value, show)">
 <option value="0">-</option>%s</select>"""
 FROM_ADDRESS = """<script>

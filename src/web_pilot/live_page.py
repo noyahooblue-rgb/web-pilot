@@ -222,7 +222,7 @@ class Loaded:
 
         return unmatched(self._answers, len(log), fits)
 
-    def asked(self, since: int) -> bool:
+    def asked(self, since: int, *, counted: bool) -> bool:
         """Whether the page asked for another part of the list since then.
 
         A request that was made before, or while recording the first page, is a page that keeps a
@@ -232,15 +232,17 @@ class Loaded:
         if not self.strict:
             return len(log) > since
         before = {identity(s.request.url) for s in log[:since]}
-        # A list that came with the document itself has no address of its own yet.
-        in_document = all(a.type == "text/html" for a in self._answers)
+        # A list that came with the document itself has no address of its own yet. Any request may
+        # be for its next page then, which is safe only when a total tells whether all was read.
+        in_document = counted and all(a.type == "text/html" for a in self._answers)
 
         def another(sent: Sent) -> bool:
             url = sent.request.url
             if identity(url) in before or any(is_for(a, url) for a in self._answers):
                 return False
             return (
-                in_document
+                not self._answers
+                or in_document
                 or sent.request.is_navigation_request()
                 or any(same_address(a, url) for a in self._answers)
             )
@@ -324,7 +326,7 @@ def rows_after_click(
     deadline = clicked + limit
     traffic.touch()
     while True:
-        asked = loaded.asked(started)
+        asked = loaded.asked(started, counted=total is not None)
         loaded.settle(deadline, all_answers=False)
         try:
             rows = read()
@@ -333,7 +335,7 @@ def rows_after_click(
                 raise
             traffic.pause()
             continue
-        if not asked and loaded.asked(started):
+        if not asked and loaded.asked(started, counted=total is not None):
             continue  # just now: these rows are older than the answer
         now = time.monotonic()
         # Rows also change by themselves, e.g. a running state. So a pager gets its time to ask.
