@@ -52,6 +52,7 @@ from web_pilot.live_page import (
 )
 from web_pilot.net_guard import (
     BlockedRequest,
+    allow_queries,
     arm_login,
     close_policy,
     install_readonly_guard,
@@ -373,12 +374,21 @@ def _check_expect(page: Page, expect: StepExpect, timeout_ms: int) -> str | None
     return last_err or "expectation not satisfied"
 
 
+#: Requests that a recording could not show: those of a SharedWorker belong to no page, and a
+#: background fetch is sent by the browser itself, past both gates of net_guard. In Chrome 128 it
+#: does not go through the proxy of its context either: only this argument stops it.
+_BROWSER_ARGS = ("--disable-shared-workers", "--disable-blink-features=BackgroundFetch")
+
+
 def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
+    def launch(**kwargs: Any) -> Browser:
+        return cast(Browser, pw.chromium.launch(headless=headless, args=_BROWSER_ARGS, **kwargs))
+
     env_bin = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH", "").strip()
     if env_bin:
-        return cast(Browser, pw.chromium.launch(headless=headless, executable_path=env_bin))
+        return launch(executable_path=env_bin)
     try:
-        return cast(Browser, pw.chromium.launch(headless=headless))
+        return launch()
     except Exception:
         for candidate in (
             "/usr/bin/chromium",
@@ -386,10 +396,7 @@ def _launch_chromium(pw: Any, *, headless: bool) -> Browser:
             "/usr/bin/google-chrome",
         ):
             if shutil.which(candidate) or Path(candidate).exists():
-                return cast(
-                    Browser,
-                    pw.chromium.launch(headless=headless, executable_path=candidate),
-                )
+                return launch(executable_path=candidate)
         raise
 
 
@@ -585,7 +592,11 @@ def run(
         in_login_step = [False]
         if flow.level == "readonly":
             # S4 network-level readonly fallback (shared implementation, see net_guard).
-            install_readonly_guard(context, in_login_step)
+            try:
+                install_readonly_guard(context, in_login_step)
+            except BaseException:
+                close_gated(context)
+                raise
             if policy_for(context) is None:
                 close_gated(context)
                 raise RuntimeError("network guard is not installed on the run's context")
@@ -595,6 +606,7 @@ def run(
         page: Page = context.new_page()
         page.set_default_timeout(timeout_ms)
         traffic = Traffic(page)
+        allow_queries(page, flow.query_posts, run_inputs)
 
         last_shot: list[str | None] = [None]
         try:
@@ -1172,7 +1184,7 @@ def _execute_step(
                 )
 
             evidence = step.loaded_by.filled(inputs) if step.loaded_by is not None else None
-            loaded = Loaded(traffic, evidence)
+            loaded = Loaded(traffic, evidence, flow.query_posts, inputs)
             wait_s = step_timeout / 1000.0
             shown = settled_rows(loaded, traffic, _rows, wait_s)
             all_rows = list(shown)

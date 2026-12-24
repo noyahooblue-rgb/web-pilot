@@ -31,24 +31,34 @@ _CHOOSING = frozenset(
     "biz task job handler code status state flag mode".split()
 )
 #: Different in every request, and without a meaning when the value is a long number.
-_CLOCK = frozenset("t ts timestamp random rand rnd r nocache".split())
+CLOCK = frozenset("t ts timestamp random rand rnd r nocache".split())
 _SECRET_WORDS = frozenset(
     "auth authorization code credential credentials jwt otp pin pwd sid sig sign signature".split()
 )
 _SECRET_RE = re.compile(
     "token|ticket|secret|passw|session|credential|jwt|(access|api|app|private|secret)key"
 )
+#: The name of a box or a field that holds a secret, for a person's window (JavaScript) and here.
+SECRET_FIELD = (
+    r"密码|口令|密钥|秘钥|授权码|鉴权码|签名|凭[证据](?!编?号)|"
+    r"(access|api|app|private|session)[\s_-]?key(?!word)|(access|session)[\s_-]?id|credential|jwt|"
+    r"验证码|校验码|动态码|passw|passcode|pwd|captcha|token|secret|\b(pin|otp|ak|sk)\b"
+)
 #: An input shorter than this is not searched for inside words.
 _LONG = 6
 
 
+def words_of(key: str) -> list[str]:
+    return [w.lower() for w in _WORD_RE.findall(key)]
+
+
 def chooses(key: str) -> bool:
-    return any(w.lower() in _CHOOSING for w in _WORD_RE.findall(key))
+    return not _CHOOSING.isdisjoint(words_of(key))
 
 
 def secret_name(key: str) -> bool:
     """Whether a field of this name may let whoever has its value in."""
-    words = [w.lower() for w in _WORD_RE.findall(key)]
+    words = words_of(key)
     return bool(_SECRET_WORDS.intersection(words) or _SECRET_RE.search("".join(words)))
 
 
@@ -60,6 +70,17 @@ def made_up(value: str) -> bool:
         and re.search(r"[A-Za-z]", value)
         and len(re.findall(r"\d", value)) >= 4
     )
+
+
+def like_a_key(value: str) -> bool:
+    """What a person typed or a body holds is less often a key than a part of an address is."""
+    if len(value) < 16 or not value.isascii() or " " in value:
+        return False
+    mixed = any(
+        all(re.search(kind, run) for kind in ("[a-z]", "[A-Z]", "[0-9]"))
+        for run in re.findall(r"[A-Za-z0-9]{16,}", value)
+    )
+    return made_up(value) or mixed or bool(re.search(r"[!#$%^&*]", value))
 
 
 def _whole(value: str) -> str:
@@ -104,10 +125,11 @@ class Answer:
     url: str  # origin + path
     query: tuple[tuple[str, str], ...]
     type: str  # "" when the answer did not say
+    post: int | None = None  # which of the flow's confirmed queries it was, if not a GET
 
     def as_data(self) -> dict[str, Any]:
-        query = [list(p) for p in self.query]
-        return {"after": self.after, "url": self.url, "query": query, "type": self.type}
+        data = {"after": self.after, "url": self.url, "query": [list(p) for p in self.query]}
+        return data | {"type": self.type} | ({} if self.post is None else {"post": self.post})
 
     def shown(self) -> str:
         """For the person who checks that there is no secret in it."""
@@ -144,6 +166,7 @@ def from_data(data: Mapping[str, Any]) -> Evidence:
                 str(a["url"]),
                 tuple((str(k), str(v)) for k, v in a["query"]),
                 str(a["type"]),
+                a.get("post"),
             )
             for a in data["answers"]
         )
@@ -164,7 +187,7 @@ def split(url: str) -> tuple[str, tuple[tuple[str, str], ...]]:
 
 def _clock(key: str, value: str) -> bool:
     name = re.sub(r"[^a-z]", "", key.lower())
-    return (key == "_" or name in _CLOCK) and bool(
+    return (key == "_" or name in CLOCK) and bool(
         re.fullmatch(r"\d{4,20}|0?\.\d+", value, re.ASCII)
     )
 

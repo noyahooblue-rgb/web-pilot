@@ -12,6 +12,8 @@ import jsonschema
 import yaml
 
 from web_pilot.load_proof import Evidence, from_data
+from web_pilot.query_post import QueryPost, problem
+from web_pilot.query_post import from_data as query_from_data
 from web_pilot.shown_version import Shows
 from web_pilot.shown_version import from_data as shows_from_data
 
@@ -49,6 +51,17 @@ VALID_ACTIONS: tuple[str, ...] = (
 )
 
 FLOW_JSON_SCHEMA: dict[str, Any] = {
+    "$defs": {
+        "pairs": {
+            "type": "array",
+            "items": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 2,
+                "maxItems": 2,
+            },
+        }
+    },
     "type": "object",
     "required": ["name", "version", "level", "sites", "steps"],
     "additionalProperties": False,
@@ -56,6 +69,22 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
         "name": {"type": "string", "minLength": 1},
         "version": {"type": "integer", "minimum": 1},
         "level": {"type": "string", "enum": ["readonly", "write"]},
+        "query_posts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["url", "content_type"],
+                "additionalProperties": False,
+                "properties": {
+                    "url": {"type": "string", "minLength": 1},
+                    "content_type": {"type": "string"},
+                    "query": {"$ref": "#/$defs/pairs"},
+                    "headers": {"$ref": "#/$defs/pairs"},
+                    "form": {"$ref": "#/$defs/pairs"},
+                    "json": {},
+                },
+            },
+        },
         "sites": {
             "type": "array",
             "minItems": 1,
@@ -157,6 +186,7 @@ FLOW_JSON_SCHEMA: dict[str, Any] = {
                                             },
                                         },
                                         "type": {"type": "string"},
+                                        "post": {"type": "integer", "minimum": 0},
                                     },
                                 },
                             },
@@ -260,6 +290,7 @@ class FlowDefinition:
     hitl_keywords: tuple[str, ...] = ()
     evidence_screenshots: str | None = None
     fast_path: str | None = None
+    query_posts: tuple[QueryPost, ...] = ()
     steps: tuple[FlowStep, ...] = ()
 
     @property
@@ -323,6 +354,33 @@ def _validate_fast_path(level: str, steps: list[FlowStep]) -> None:
                 raise FlowValidationError(
                     f"fast_path: step '{st.id}' needs a browser", step_id=st.id
                 )
+
+
+def _validate_query_post(
+    raw: dict[str, Any], sites: tuple[str, ...], inputs: set[str]
+) -> QueryPost:
+    """A request that a readonly flow may POST, because a person confirmed that it only asks."""
+    from web_pilot.site_gate import is_site_allowed  # that module imports this one
+
+    try:
+        entry = query_from_data(raw)
+    except ValueError as exc:
+        raise FlowValidationError(str(exc)) from exc
+    parts = urllib.parse.urlsplit(entry.url)
+    if (
+        parts.scheme not in ("http", "https")
+        or "@" in parts.netloc
+        or "?" in entry.url
+        or "#" in entry.url
+        or not _LOGIN_PATH_RE.match(parts.path)
+        or not is_site_allowed(entry.url, sites)
+    ):
+        raise FlowValidationError("query_posts needs a plain address on one of the sites")
+    if reason := problem(entry):
+        raise FlowValidationError(f"query_posts: {reason}")
+    if unknown := entry.inputs() - inputs:
+        raise FlowValidationError(f"query_posts uses unknown inputs {sorted(unknown)}")
+    return entry
 
 
 _LOGIN_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$")
@@ -621,6 +679,15 @@ def validate_flow_data(data: Any) -> FlowDefinition:
     if fast_path is not None:
         _validate_fast_path(level, parsed_steps)
 
+    query_posts = tuple(
+        _validate_query_post(raw, sites, defined_inputs) for raw in data.get("query_posts") or []
+    )
+    if query_posts and level != "readonly":
+        raise FlowValidationError("query_posts is for readonly flows only")
+    used = [a.post for s in parsed_steps if s.loaded_by for a in s.loaded_by.answers]
+    if any(at is not None and at >= len(query_posts) for at in used):
+        raise FlowValidationError("loaded_by names a query that query_posts does not have")
+
     return FlowDefinition(
         name=str(data["name"]),
         version=int(data["version"]),
@@ -635,6 +702,7 @@ def validate_flow_data(data: Any) -> FlowDefinition:
         hitl_keywords=tuple(str(x) for x in (data.get("hitl_keywords") or [])),
         evidence_screenshots=evidence_mode,
         fast_path=fast_path,
+        query_posts=query_posts,
         steps=tuple(parsed_steps),
     )
 

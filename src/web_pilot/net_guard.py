@@ -16,6 +16,21 @@ Human window
     returns, or after 10 minutes at the latest. A script of the page is not a person: its other
     requests stay blocked.
 
+Confirmed queries
+    Many list pages ask with POST. A readonly flow may hold such requests in ``query_posts``, each
+    confirmed by a person during the recording. A POST goes out only if it is literally one of them
+    (query_post.py says what may differ) and comes from the page that the flow works on: no frame,
+    no other window. When its answer redirects it, the next hop is refused.
+
+Two gates
+    A route handler belongs to the pages of a context. It does not see a request of a SharedWorker,
+    of a window that was opened a moment ago, or of a page that is being left. So the handler only
+    judges. What it lets out it registers, and a second gate holds every request of the whole
+    browser: anything else than a read goes on only as a registered one, once. What nobody
+    registered is refused, whatever sent it. For plain http the SiteGate asks a third time.
+    While a readonly flow runs, a page opened later in another context of the same browser cannot
+    write either. A page that was open before may still do so.
+
 Audit
     Every POST that is let through is recorded (method, origin + path, reason code). Never the
     query string and never the body.
@@ -32,21 +47,26 @@ Sites (WB6)
 
 from __future__ import annotations
 
+import base64
 import posixpath
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import SplitResult, unquote, urlsplit
 
-from playwright.sync_api import BrowserContext, Locator, Page
+from playwright.sync_api import Browser, BrowserContext, Locator, Page
+from playwright.sync_api import Error as PlaywrightError
 
 from web_pilot.flow import matches_danger_keyword
+from web_pilot.query_post import QueryPost, unusual, which
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 LOGIN_WINDOW_SECONDS = 30.0
+#: A registered request reaches the second gate at once; one that does not was given up by the page.
+REGISTERED_SECONDS = 10.0
 LOGIN_MAX_POSTS = 3
 HUMAN_MAX_POSTS = 5
 HUMAN_WINDOW_SECONDS = 600.0
@@ -122,6 +142,10 @@ class LoginPolicy:
         self._paths: frozenset[str] = frozenset()
         self._opened_at: float | None = None
         self._used = 0
+        self._sent: set[tuple[str, str]] = set()
+        self._query_page: Page | None = None
+        self._queries: tuple[QueryPost, ...] = ()
+        self._inputs: dict[str, Any] = {}
 
     # -- login allowance -------------------------------------------------------------------
     def arm(
@@ -187,6 +211,15 @@ class LoginPolicy:
         with self._lock:
             self.blocked.append(BlockedRequest(method.upper(), record_target(url), reason))
 
+    def passed(self, method: str, url: str) -> None:
+        """The browser is about to send this."""
+        with self._lock:
+            self._sent.add((method.upper(), url.split("#")[0]))
+
+    def sent(self, method: str, url: str) -> bool:
+        with self._lock:
+            return (method.upper(), url.split("#")[0]) in self._sent
+
     def allows(self, method: str, url: str) -> bool:
         """True if this request may go out; every decision is recorded (blocked / allowed)."""
         m = method.upper()
@@ -199,6 +232,22 @@ class LoginPolicy:
         with self._lock:
             self.allowed.append(AllowedRequest(m, record_target(url), code))
         return True
+
+    def confirmed(self, request: Any) -> QueryPost | None:
+        """The query that a person confirmed and that this request is; recorded when it is one."""
+        try:
+            if self._query_page is None or request.frame != self._query_page.main_frame:
+                return None
+        except PlaywrightError:  # it belongs to no page, or to one that is only being opened
+            return None
+        at = which(self._queries, request, self._inputs)
+        if at is None:
+            return None
+        with self._lock:
+            self.allowed.append(
+                AllowedRequest("POST", record_target(str(request.url)), "CONFIRMED_QUERY")
+            )
+        return self._queries[at]
 
     def _decide(self, method: str, url: str) -> tuple[str | None, str]:
         with self._lock:
@@ -231,6 +280,122 @@ def policy_for(context: BrowserContext) -> LoginPolicy | None:
     return _POLICIES.get(context)
 
 
+@dataclass(frozen=True)
+class _Registered:
+    policy: LoginPolicy
+    request: Any
+    what: tuple[Any, ...]
+    login: bool
+    at: float
+
+
+def _what(method: str, url: str, headers: Mapping[str, str], body: bytes) -> tuple[Any, ...]:
+    """What must be the same for both gates. The type of the body counts like an unusual header."""
+    kind = {k.lower(): v for k, v in headers.items()}.get("content-type", "")
+    return method.upper(), url.split("#")[0], kind, unusual(headers), body
+
+
+class _BrowserGate:
+    """Holds every request of a browser and lets a write go on only once, as registered."""
+
+    def __init__(self, browser: Browser) -> None:
+        self.policies: list[LoginPolicy] = []
+        self._registered: list[_Registered] = []
+        self._logins: dict[str, LoginPolicy] = {}  # the browser's number of a request that went out
+        self._cdp = browser.new_browser_cdp_session()
+        self._cdp.on("Fetch.requestPaused", self._held)
+        self._cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
+
+    def register(self, policy: LoginPolicy, request: Any, body: bytes, *, login: bool) -> None:
+        what = _what(request.method, request.url, request.headers, body)
+        self._registered.append(_Registered(policy, request, what, login, time.monotonic()))
+
+    def forget(self, policy: LoginPolicy, request: Any = None) -> None:
+        """The page gave this request up, or is gone with all of them."""
+        self._registered = [
+            r
+            for r in self._registered
+            if r.policy is not policy or (request is not None and r.request != request)
+        ]
+
+    def release(self, policy: LoginPolicy) -> bool:
+        """This context is closed. True when it was the last one and the gate is gone.
+
+        Letting go of a held request sends it. Whoever calls this has cut the network before.
+        """
+        self.forget(policy)
+        self.policies = [p for p in self.policies if p is not policy]
+        if self.policies:
+            return False
+        try:
+            self._cdp.send("Fetch.disable")
+            self._cdp.detach()
+        except PlaywrightError:
+            pass  # the browser is gone
+        return True
+
+    def _held(self, event: dict[str, Any]) -> None:
+        number, request = str(event["requestId"]), event["request"]
+        method, url = str(request["method"]).upper(), str(request["url"])
+        reason = "" if method in SAFE_METHODS else self._refusal(event, number, method, url)
+        try:
+            if reason:
+                for policy in self.policies:
+                    policy.refuse(method, url, reason)
+                fail = {"requestId": number, "errorReason": "BlockedByClient"}
+                self._cdp.send("Fetch.failRequest", fail)
+            else:
+                self._cdp.send("Fetch.continueRequest", {"requestId": number})
+        except PlaywrightError:
+            pass  # given up in the meantime; it was not sent
+
+    def _refusal(self, event: dict[str, Any], number: str, method: str, url: str) -> str:
+        if before := event.get("redirectedRequestId"):
+            policy = self._logins.get(str(before))
+            if policy is None:
+                return "a confirmed query was redirected"
+        else:
+            entry = self._take(event["request"], method, url)
+            if entry is None:
+                return "write request that no page was allowed to send"
+            policy = entry.policy
+            if not entry.login:
+                policy.passed(method, url)
+                return ""
+        self._logins[number] = policy
+        policy.passed(method, url)
+        return ""
+
+    def _take(self, request: dict[str, Any], method: str, url: str) -> _Registered | None:
+        oldest = time.monotonic() - REGISTERED_SECONDS
+        self._registered = [r for r in self._registered if r.at >= oldest]
+        parts = [str(p.get("bytes") or "") for p in request.get("postDataEntries") or []]
+        body = b"".join(map(base64.b64decode, parts))
+        if not body and request.get("postData"):
+            body = str(request["postData"]).encode()
+        if request.get("hasPostData") and (not body or not all(parts)):
+            return None  # nobody can see what it says
+        what = _what(method, url, request.get("headers") or {}, body)
+        found = next((r for r in self._registered if r.what == what), None)
+        if found is not None:
+            self._registered.remove(found)
+        return found
+
+
+_BROWSER_GATES: weakref.WeakKeyDictionary[Browser, _BrowserGate] = weakref.WeakKeyDictionary()
+
+
+def release_guard(context: BrowserContext) -> None:
+    """After `context` was closed and its network cut: other contexts may use the browser again."""
+    policy = _POLICIES.get(context)
+    browser = context.browser if policy is not None else None
+    if policy is None or browser is None:
+        return
+    gate = _BROWSER_GATES.get(browser)
+    if gate is not None and gate.release(policy):
+        _BROWSER_GATES.pop(browser, None)
+
+
 def install_readonly_guard(
     context: BrowserContext,
     in_login_step: list[bool],
@@ -238,7 +403,14 @@ def install_readonly_guard(
     clock: Callable[[], float] = time.monotonic,
 ) -> LoginPolicy:
     """Install the guard on `context`. `in_login_step[0]` says a login action is running."""
+    browser = context.browser
+    if browser is None:
+        raise RuntimeError("a readonly flow needs a browser of its own, not a stored profile")
     policy = LoginPolicy(clock=clock)
+    gate = _BROWSER_GATES.get(browser)
+    if gate is None:
+        gate = _BROWSER_GATES[browser] = _BrowserGate(browser)
+    gate.policies.append(policy)
     _POLICIES[context] = policy
 
     def _guard(route: Any) -> None:
@@ -247,7 +419,14 @@ def install_readonly_guard(
         url = str(request.url)
         if method in SAFE_METHODS:
             route.continue_()
+        elif (query := policy.confirmed(request)) is not None:
+            # A body that cannot be seen looks like none. So "none" is made sure of.
+            empty = query.kind == "none"
+            body = b"" if empty else request.post_data_buffer or b""
+            gate.register(policy, request, body, login=False)
+            route.continue_(**({"post_data": b""} if empty else {}))
         elif (in_login_step[0] or policy.in_human_window) and policy.allows(method, url):
+            gate.register(policy, request, request.post_data_buffer or b"", login=True)
             route.continue_()
         else:
             if not (in_login_step[0] or policy.in_human_window):
@@ -255,7 +434,16 @@ def install_readonly_guard(
             route.abort("blockedbyclient")
 
     context.route("**/*", _guard)
+    context.on("requestfailed", lambda request: gate.forget(policy, request))
+    context.on("page", lambda page: page.on("close", lambda _: gate.forget(policy)))
     return policy
+
+
+def allow_queries(page: Page, queries: tuple[QueryPost, ...], inputs: Mapping[str, Any]) -> None:
+    """Let ``page`` send the confirmed queries of its flow."""
+    policy = policy_for(page.context)
+    if policy is not None:
+        policy._query_page, policy._queries, policy._inputs = page, queries, dict(inputs)
 
 
 def arm_login(

@@ -34,12 +34,22 @@ from web_pilot.load_proof import (
     describe,
     identity,
     left_over,
-    made_up,
+    like_a_key,
     secret_name,
     split,
     templated,
 )
 from web_pilot.net_guard import SAFE_METHODS, record_target
+from web_pilot.query_post import (
+    Candidate,
+    QueryPost,
+    ShapeError,
+    candidate,
+    read_request,
+    reminder,
+    which,
+)
+from web_pilot.query_post import identity as query_identity
 from web_pilot.shown_version import Shows, distinctive, named_versions, written_as
 
 MAX_PAGES = 100
@@ -69,13 +79,35 @@ class Demonstration:
     seen: list[dict[str, str]]
     #: How the page names the version: "column", "page" or "" (see RunResult.version_from).
     version_from: str = ""
-    #: Requests other than reads that the pages sent; a readonly replay blocks them.
+    #: Requests other than reads that the pages sent and nobody confirmed; a replay blocks them.
     writes: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Post:
+    """A POST of the recording that the person is asked about."""
+
+    address: str
+    found: Candidate | None
+    reason: str = ""  # why it cannot be confirmed
+
+    def shown(self, no: int) -> dict[str, Any]:
+        """For the bar in the page; what it says stays on this computer."""
+        lines = self.found.entry.lines()[1:] if self.found else []
+        may = self.found.may_differ if self.found else {}
+        word = reminder(self.found.entry) if self.found else ""
+        return {
+            "no": no,
+            "address": self.address,
+            "reason": self.reason,
+            "word": word,
+            "values": [{"no": i, "text": t, "may": i in may} for i, t in enumerate(lines)],
+        }
 
 
 @dataclass
 class _Session:
-    mode: str  # signin | walk | table | next | shows | check | done
+    mode: str  # signin | walk | table | next | shows | posts | check | done
     versions: dict[str, str] = field(default_factory=dict)
     actions: list[dict[str, Any]] = field(default_factory=list)
     table: dict[str, Any] | None = None
@@ -88,6 +120,10 @@ class _Session:
     review: Callable[[], list[str]] = list
     written: list[str] = field(default_factory=list)
     loading: Callable[[], bool] = bool
+    #: The POST requests so far, and those that the person confirmed (None: not asked yet).
+    posts: Callable[[], list[_Post]] = list
+    asked: list[_Post] = field(default_factory=list)
+    queries: tuple[QueryPost, ...] | None = None
 
     def handle(self, event: dict[str, Any]) -> dict[str, Any]:
         """One event of the page; the answer is what the page's bar shows next."""
@@ -103,13 +139,35 @@ class _Session:
             self.problem, self.mode = str(exc), "done"
         if self.mode == "check" and before != "check":
             try:
-                self.written = self.review()
-            except DemonstrationError as exc:
-                self.problem, self.mode = str(exc), "done"
-            else:
+                if self.queries is None:
+                    self.asked = self.posts()
                 if self.versions and self.shows is None:
                     self.mode = "shows"
-        return {"mode": self.mode, "written": self.written if self.mode == "check" else []}
+                elif self.asked and self.queries is None:
+                    self.mode = "posts"
+                else:
+                    self.written = self.review()
+            except DemonstrationError as exc:
+                self.problem, self.mode = str(exc), "done"
+        answer: dict[str, Any] = {"mode": self.mode, "written": []}
+        if self.mode == "check":
+            answer["written"] = self.written
+        if self.mode == "posts":
+            answer["posts"] = [post.shown(no) for no, post in enumerate(self.asked)]
+        return answer
+
+    def _confirm(self, picks: list[dict[str, Any]]) -> None:
+        entries: dict[str, QueryPost] = {}
+        for pick in picks:
+            found = self.asked[int(pick["no"])].found
+            if found is None:
+                raise DemonstrationError("这个请求不能放行，这次录制作废")
+            try:
+                entry = found.confirmed({int(n) for n in pick["differ"]})
+            except ShapeError as exc:
+                raise DemonstrationError(str(exc)) from exc
+            entries[json.dumps(entry.as_data(), sort_keys=True)] = entry
+        self.queries = tuple(entries.values())
 
     def _take(self, event: dict[str, Any]) -> None:
         kind = str(event.get("kind"))
@@ -122,8 +180,15 @@ class _Session:
                 "这个网页上没有写这张单的版本号，程序没法核对读到的是不是这张单，"
                 "所以不能录。请照常手工填写"
             )
+        elif kind == "mode" and event["mode"] == "changes":
+            raise DemonstrationError(
+                "这个网页发出的请求里有改动操作，或分不清是不是，所以不能录。请照常手工填写"
+            )
         elif kind == "mode":
             self.mode = str(event["mode"])
+        elif kind == "posts" and self.mode == "posts":
+            self._confirm(event["picks"])
+            self.mode = "check"
         elif kind == "secret":
             self.problem = UNSUPPORTED["password"]
             self.mode = "done"
@@ -263,7 +328,8 @@ def demonstrate(
         raise DemonstrationError("起始网址里带着登录票据。请先登录，再换成不带票据的网址")
     session = _Session("walk", numbers)
     hosts: dict[str, None] = {}
-    writes: dict[str, None] = {}
+    changes: list[Request] = []  # everything else than reads
+    writes: list[str] = []
     answers: list[Answer] = []
     after: list[int] = []  # for every request in the log, the action before it
 
@@ -272,7 +338,7 @@ def demonstrate(
         if parts.scheme in ("http", "https") and parts.hostname:
             hosts[parts.hostname] = None
             if request.method.upper() not in SAFE_METHODS:
-                writes[f"{request.method.upper()} {shown_address(request.url)}"] = None
+                changes.append(request)
 
     def popped_up(_page: Page) -> None:
         session.handle({"kind": "popup"})
@@ -294,7 +360,11 @@ def demonstrate(
                 answers = _answers(session, sent, inputs)
                 return _written(url, session, answers, inputs)
 
+            def posts() -> list[_Post]:
+                return _posts(page, session, traffic, inputs)
+
             session.review = review
+            session.posts = posts
             session.loading = traffic.loading
             page.on("request", note)
             context.on("request", requested)
@@ -303,6 +373,8 @@ def demonstrate(
             if on_page is not None:
                 on_page(page)
             _wait(page, session, timeout_s)
+            left = [r for r in changes if which(session.queries or (), r, inputs) is None]
+            writes = [f"{r.method.upper()} {shown_address(r.url)}" for r in left]
         finally:
             browser.close()
     if session.problem:
@@ -321,6 +393,7 @@ def demonstrate(
         },
         session.next_target,
         hosts,
+        session.queries or (),
     )
     try:
         validate_flow_data(flow)
@@ -336,7 +409,7 @@ def demonstrate(
         headers=[str(h) for h in session.table["headers"]],
         seen=[dict(r) for r in session.table["rows"]],
         version_from="" if session.shows is None else "column" if session.shows.column else "page",
-        writes=list(writes),
+        writes=list(dict.fromkeys(writes)),
     )
 
 
@@ -355,7 +428,7 @@ def _written(
         lines.append(("表格的列", "、".join(h for h in session.table["headers"] if h)))
     shown = [f"{name}：{value}" for name, value in lines]
     varying = [s for s in shown if templated(s, inputs) != s]
-    requests = [f"请求：{a.shown()}" for a in answers]
+    requests = [f"请求：{a.shown()}" for a in answers if a.post is None]
     varying += [r for r in requests if "{input." in r]
     fixed = [s for s in [*shown, *requests] if s not in varying]
     check = []
@@ -363,7 +436,43 @@ def _written(
         where = f"表格“{at.column}”列的每一格" if at.column else f"“{at.text}”"
         where = where.replace(f"{{input.{at.input}}}", inputs[at.input])
         check = ["【核对版本号】", f"每次都要写着这张单的 {at.input}：{where}"]
-    return [*check, "【随单变化】", *(varying or ["无"]), "【每张单都一样】", *(fixed or ["无"])]
+    posts = [line for query in session.queries or () for line in query.lines()]
+    if posts:
+        posts = ["【会放行的 POST 查询】", *posts]
+    return [
+        *(*check, "【随单变化】", *(varying or ["无"])),
+        *("【每张单都一样】", *(fixed or ["无"]), *posts),
+    ]
+
+
+def _posts(page: Page, session: _Session, traffic: Traffic, inputs: dict[str, str]) -> list[_Post]:
+    """What the pages asked with something else than GET, each request once."""
+    found: dict[str, _Post] = {}
+    here = traffic.document()
+    for sent in traffic.log:
+        # What a page that is gone asked may have been cut short by the next page. The way there
+        # still needs it, whatever became of it.
+        done = sent not in here or (sent.state == "ok" and sent.done_at <= session.picked_at)
+        if not sent.write or not done or sent.sent_at > session.picked_at:
+            continue
+        address, request = sent.address(), sent.request
+        try:
+            if request.method.upper() != "POST":
+                raise ShapeError("不是 POST")
+            if request.frame != page.main_frame:
+                raise ShapeError("它是网页里嵌着的页面发出的")
+            raw = read_request(request.url, request.headers, request.post_data_buffer)
+            post = _Post(address, candidate(raw, inputs))
+        except ShapeError as exc:
+            if sent in here:
+                raise DemonstrationError(
+                    f"这个网页发出了 {address}。它可能就是查询，但助手不能放行：{exc}。"
+                    "所以这个网页还不能录，请照常手工填写"
+                ) from None
+            post = _Post(address, None, str(exc))
+        key = post.found.entry.as_data() if post.found else [address, post.reason]
+        found.setdefault(json.dumps(key, sort_keys=True), post)
+    return list(found.values())
 
 
 def _answers(
@@ -371,12 +480,21 @@ def _answers(
 ) -> list[Answer]:
     """What was answered in the page with the table, action by action (see load_proof.py)."""
     good = [(no, s) for no, s in log if s.state == "ok" and s.done_at <= session.picked_at]
-    writes = sorted({s.address() for _, s in good if s.write})
+    queries = session.queries or ()
+    query = {i: which(queries, s.request, inputs) for i, (_, s) in enumerate(good) if s.write}
+    writes = sorted({good[i][1].address() for i, at in query.items() if at is None})
     if writes:
         raise DemonstrationError(
-            f"这个网页发出了 {'、'.join(writes)}。它可能就是查询，但助手目前不能放行，"
-            "所以这个平台还不能录，请照常手工填写"
+            f"显示表格的网页发出了 {'、'.join(writes)}，没有确认它只是查询。"
+            "它可能就是查出这张表的请求，拦住它就读不到，所以不能录。请照常手工填写"
         )
+
+    def same_as(sent: Sent) -> str:
+        at = which(queries, sent.request, inputs) if sent.write else None
+        if at is None:
+            return identity(sent.request.url)
+        return query_identity(queries[at], sent.request)
+
     good = _without_half_typed(session, good)
     numbers = [0, *(a["no"] for a in session.actions)]
     # An action that was replaced by its repetition will not be done again.
@@ -384,24 +502,38 @@ def _answers(
     good = [(no, s) for no, s in good if no in numbers or split(s.request.url)[0] not in lasting]
     # The same request twice after one action is a page that keeps asking. Once is enough then, but
     # after the last action: an earlier answer may be older than what that action changed.
-    times = Counter((no, identity(s.request.url)) for no, s in good)
+    times = Counter((no, same_as(s)) for no, s in good)
     polled = {same for (_, same), n in times.items() if n > 1}
-    last = {identity(s.request.url): i for i, (_, s) in enumerate(good)}
+    last = {same_as(s): i for i, (_, s) in enumerate(good)}
     answers = []
     for i, (no, s) in enumerate(good):
-        same = identity(s.request.url)
+        same = same_as(s)
         if same in polled and i != last[same]:
             continue
         step = max(i for i, number in enumerate(numbers) if number <= no)
         after = f"s{step}" if step else "open"
-        answers.append(describe(after, s.request.url, s.type, inputs))
+        at = which(queries, s.request, inputs) if s.write else None
+        if at is None:
+            answers.append(describe(after, s.request.url, s.type, inputs))
+        else:
+            answers.append(Answer(after, queries[at].url, (), s.type, at))
     return answers
+
+
+def _asked(sent: Sent) -> tuple[str, list[tuple[Any, str]]]:
+    """The address of a request, and every value it sent."""
+    if not sent.write:
+        target, query = split(sent.request.url)
+        return target, list(query)
+    request = sent.request
+    seen = read_request(request.url, request.headers, request.post_data_buffer)
+    return f"{request.method} {seen.url}", [(place, str(v)) for place, v in seen.leaves()]
 
 
 def _without_half_typed(session: _Session, good: list[tuple[int, Sent]]) -> list[tuple[int, Sent]]:
     """Without the searches that a page made while the person was typing; a replay types at once."""
     typed = {str(a["value"]) for a in session.actions if a["kind"] == "fill"}
-    asked = [split(s.request.url) for _, s in good]
+    asked = [_asked(s) for _, s in good]
 
     def half(i: int) -> bool:
         target, query = asked[i]
@@ -426,17 +558,6 @@ def _fixed(text: str, inputs: dict[str, str]) -> str:
     return templated(text, inputs)
 
 
-def _like_a_key(value: str) -> bool:
-    """What a person typed is less often a key than a field of a request, but costs more."""
-    if len(value) < 16 or not value.isascii() or " " in value:
-        return False
-    mixed = any(
-        all(re.search(kind, run) for kind in ("[a-z]", "[A-Z]", "[0-9]"))
-        for run in re.findall(r"[A-Za-z0-9]{16,}", value)
-    )
-    return made_up(value) or mixed or bool(re.search(r"[!#$%^&*]", value))
-
-
 def _value(action: dict[str, Any], inputs: dict[str, str]) -> str:
     text = str(action["value"])
     # The value of a choice may be a number that says nothing; what the person saw says more.
@@ -444,7 +565,7 @@ def _value(action: dict[str, Any], inputs: dict[str, str]) -> str:
     if shown and _fixed(shown, inputs) != shown:
         return templated(shown, inputs)
     kept = _fixed(text, inputs)
-    if action["kind"] == "fill" and _like_a_key(kept):
+    if action["kind"] == "fill" and like_a_key(kept):
         raise DemonstrationError(
             f"“{str(action.get('label', ''))[:40]}”里填的内容像密钥，不能写进流程，这次录制作废。"
             "如果是单号或日期这类每张单不同的内容，也不能录，请照常手工填写"
@@ -496,6 +617,7 @@ def build_flow(
     table: dict[str, Any],
     next_target: list[dict[str, Any]],
     hosts: Iterable[str],
+    queries: Iterable[QueryPost] = (),
 ) -> dict[str, Any]:
     steps: list[dict[str, Any]] = [
         {"id": "open", "intent": "打开起始页", "action": "goto", "url": _fixed(url, inputs)}
@@ -532,16 +654,18 @@ def build_flow(
     if next_target:
         read |= {"next": _target(next_target, inputs), "max_pages": MAX_PAGES}
     steps.append(read)
+    posts = [query.as_data() for query in queries]
     return {
         "name": name,
         "version": 1,
         "level": "readonly",
         "sites": sorted(hosts),
+        **({"query_posts": posts} if posts else {}),
         # Only what the way needs: the next order may lack the others.
         "inputs": {
             key: "随发版单变化"
             for key in inputs
-            if f"{{input.{key}}}" in json.dumps(steps)
+            if f"{{input.{key}}}" in json.dumps([steps, posts])
             or (shows and key in [shows["input"], *shows["also"]])
         },
         "outputs": {"rows": "{steps.rows.out}"},

@@ -210,7 +210,7 @@ def type_and_pick(page: Page, text: str, row: str) -> None:
     press_bar(page, "只有一页")
 
 
-def test_a_list_that_is_queried_with_post_is_refused_at_once(
+def test_a_list_that_is_queried_with_post_is_refused_unless_it_is_confirmed(
     vault: EncryptedStorageStateVault,
 ) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), type("Post", (Handler,), {"method": "POST"}))
@@ -218,13 +218,15 @@ def test_a_list_that_is_queried_with_post_is_refused_at_once(
     base = f"http://127.0.0.1:{server.server_port}"
 
     def person(page: Page) -> None:
-        type_and_pick(page, V2, V2)  # ends the recording
+        type_and_pick(page, V1, V1)
+        page.get_by_role("cell", name=V1).click()
+        press_bar(page, "勾好了")  # without a tick; ends the recording
 
     try:
         with pytest.raises(DemonstrationError, match="手工填写") as caught:
             show(base, vault, person)
         assert f"POST {base}/api/orders" in str(caught.value)
-        assert V2 not in str(caught.value)  # not the query string
+        assert V1 not in str(caught.value)  # not the query string
     finally:
         server.shutdown()
         server.server_close()
