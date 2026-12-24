@@ -27,13 +27,13 @@ _WATCH_JS = r"""
   const VERSIONS = __VERSIONS__;
   const linesExcept = __LINES__;
   let mode = 'walk';
-  let written = [];
+  let written = [], posts = [];
   let host = null;
   const sent = new WeakMap(); // field -> value already sent
 
   const send = async event => {
     const now = await window.__wpEvent(event);
-    ({ mode, written } = now);
+    ({ mode, written, posts = [] } = now);
     draw(now.note);
   };
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
@@ -307,15 +307,60 @@ _WATCH_JS = r"""
 
   // ---- the bar -----------------------------------------------------------------------------
 
+  const BUTTON = 'padding:6px 14px;border:0;border-radius:6px;background:#ffd166;color:#12325b;font:inherit;cursor:pointer;flex:none';
   const BAR = {
     signin: ['请在这个窗口里登录，登录好以后点右边', ['登录好了', 'done']],
     walk: ['正在录制：照平时那样走到要读的列表', ['到了，选表格', 'table']],
     table: ['请点一下表格里的任意一行', ['还没到，继续走', 'walk']],
     next: ['请点一下“下一页”按钮', ['只有一页', 'check']],
     shows: ['请点一下网页上写着这张单版本号的地方：标题，或表格里写着版本号的那一格。回放时靠它核对没有读错单', ['网页上没有写', 'missing']],
+    posts: ['这个网页用下面这些 POST 请求取数据。请逐个看，只是查询、不会改动任何东西的才勾选；分不清就别勾', ['有改动操作，作废', 'changes']],
     check: ['下面这些会写进流程，别人也能看到。里面有没有密码、口令？', ['没有，保存', 'done'], ['有，作废', 'secret']],
     done: ['好了，窗口会自动关闭'],
   };
+
+  // Every POST with all that it says. The person ticks those that only ask, and says which of the
+  // values differ every time.
+  function postList(list) {
+    const tick = (where, text, name) => {
+      const label = document.createElement('label'), box = document.createElement('input');
+      label.style.cssText = 'cursor:pointer';
+      box.type = 'checkbox';
+      box.setAttribute('aria-label', name);
+      label.append(box, text);
+      where.append(label);
+      return box;
+    };
+    const boxes = posts.map(post => {
+      const part = document.createElement('div');
+      part.style.cssText = 'margin-top:10px;padding-top:8px;border-top:1px solid #4a6a94';
+      list.append(part);
+      if (post.reason) {
+        part.append(`${post.address}\n不能放行：${post.reason}`);
+        return null;
+      }
+      const only = tick(part, `只是查询：${post.address}`, `只是查询 ${post.no + 1}`);
+      if (post.word) part.append(`\n注意：里面有“${post.word}”，请确认它不会改动`);
+      const differ = [];
+      for (const value of post.values) {
+        const line = document.createElement('div');
+        line.style.paddingLeft = '22px';
+        line.append(value.text);
+        if (value.may) differ.push([value.no, tick(line, '每次都不同，不核对', `每次都不同 ${value.text}`)]);
+        part.append(line);
+      }
+      return { no: post.no, only, differ };
+    });
+    const ok = document.createElement('button');
+    ok.textContent = '勾好了';
+    ok.style.cssText = BUTTON;
+    ok.onclick = () => send({
+      kind: 'posts',
+      picks: boxes.filter(b => b && b.only.checked)
+        .map(b => ({ no: b.no, differ: b.differ.filter(([, box]) => box.checked).map(([no]) => no) })),
+    });
+    return ok;
+  }
 
   function draw(note) {
     if (!top_ || !document.body) return;
@@ -333,10 +378,11 @@ _WATCH_JS = r"""
     span.style.cssText = 'white-space:pre-line;max-width:60vw;max-height:50vh;overflow:auto;overflow-wrap:anywhere';
     span.textContent = [note || text, ...written].join('\n');
     bar.append(span);
+    if (mode === 'posts') bar.append(postList(span));
     for (const [title, next] of buttons) {
       const b = document.createElement('button');
       b.textContent = title;
-      b.style.cssText = 'padding:6px 14px;border:0;border-radius:6px;background:#ffd166;color:#12325b;font:inherit;cursor:pointer';
+      b.style.cssText = BUTTON;
       b.onclick = () => send(next === 'secret' ? { kind: 'secret' } : { kind: 'mode', mode: next });
       bar.append(b);
     }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +21,8 @@ from web_pilot.load_proof import (
     unmatched,
 )
 from web_pilot.net_guard import SAFE_METHODS, record_target
+from web_pilot.query_post import QueryPost, which
+from web_pilot.query_post import identity as query_identity
 
 #: No request in flight and none started for this long: the page has loaded what it wanted to.
 QUIET_SECONDS = 0.5
@@ -201,10 +203,31 @@ class Traffic:
 class Loaded:
     """Whether what the table shows is the answer to the last query."""
 
-    def __init__(self, traffic: Traffic, evidence: Evidence | None) -> None:
+    def __init__(
+        self,
+        traffic: Traffic,
+        evidence: Evidence | None,
+        queries: tuple[QueryPost, ...] = (),
+        inputs: Mapping[str, Any] | None = None,
+    ) -> None:
         self._traffic = traffic
+        self._queries = queries
+        self._inputs = inputs or {}
+        self._known: dict[Request, int | None] = {}
         self._answers = evidence.answers if evidence is not None else ()
         self.strict = evidence is not None
+
+    def _query(self, sent: Sent) -> int | None:
+        """Which confirmed query a write is."""
+        if sent.request not in self._known:
+            self._known[sent.request] = which(self._queries, sent.request, self._inputs)
+        return self._known[sent.request]
+
+    def _identity(self, sent: Sent) -> str:
+        at = self._query(sent) if sent.write else None
+        if at is None:
+            return f"{sent.write} {identity(sent.request.url)}"
+        return query_identity(self._queries[at], sent.request)
 
     def missing(self) -> list[Answer]:
         """The recorded answers that did not come again since the step they came after."""
@@ -215,9 +238,12 @@ class Loaded:
             return (
                 i >= self._traffic.mark(answer.after)
                 and sent.state == "ok"
-                and not sent.write
                 and (sent.type == answer.type or (sent.status == 304 and not sent.type))
-                and is_for(answer, sent.request.url)
+                and (
+                    not sent.write and is_for(answer, sent.request.url)
+                    if answer.post is None
+                    else sent.write and self._query(sent) == answer.post
+                )
             )
 
         return unmatched(self._answers, len(log), fits)
@@ -231,20 +257,25 @@ class Loaded:
         log = self._traffic.log
         if not self.strict:
             return len(log) > since
-        before = {identity(s.request.url) for s in log[:since]}
+        before = {self._identity(s) for s in log[:since]}
         # A list that came with the document itself has no address of its own yet. Any request may
         # be for its next page then, which is safe only when a total tells whether all was read.
         in_document = counted and all(a.type == "text/html" for a in self._answers)
 
         def another(sent: Sent) -> bool:
             url = sent.request.url
-            if identity(url) in before or any(is_for(a, url) for a in self._answers):
+            if self._identity(sent) in before:
+                return False
+            if sent.write:
+                at = self._query(sent)
+                return at is not None and any(a.post == at for a in self._answers)
+            if any(a.post is None and is_for(a, url) for a in self._answers):
                 return False
             return (
                 not self._answers
                 or in_document
                 or sent.request.is_navigation_request()
-                or any(same_address(a, url) for a in self._answers)
+                or any(a.post is None and same_address(a, url) for a in self._answers)
             )
 
         return any(map(another, log[since:]))

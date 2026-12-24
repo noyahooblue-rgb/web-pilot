@@ -52,6 +52,7 @@ from web_pilot.live_page import (
 )
 from web_pilot.net_guard import (
     BlockedRequest,
+    allow_queries,
     arm_login,
     close_policy,
     install_readonly_guard,
@@ -595,6 +596,7 @@ def run(
         page: Page = context.new_page()
         page.set_default_timeout(timeout_ms)
         traffic = Traffic(page)
+        allow_queries(page, flow.query_posts, run_inputs)
 
         last_shot: list[str | None] = [None]
         try:
@@ -1172,7 +1174,7 @@ def _execute_step(
                 )
 
             evidence = step.loaded_by.filled(inputs) if step.loaded_by is not None else None
-            loaded = Loaded(traffic, evidence)
+            loaded = Loaded(traffic, evidence, flow.query_posts, inputs)
             wait_s = step_timeout / 1000.0
             shown = settled_rows(loaded, traffic, _rows, wait_s)
             all_rows = list(shown)

@@ -16,6 +16,13 @@ Human window
     returns, or after 10 minutes at the latest. A script of the page is not a person: its other
     requests stay blocked.
 
+Confirmed queries
+    Many list pages ask with POST. A readonly flow may hold such requests in ``query_posts``, each
+    confirmed by a person during the recording. A POST goes out only if it is literally one of them
+    (query_post.py says what may differ) and comes from the page that the flow works on: no frame,
+    no other window. An answer that redirects it is cut off, because the browser would send the body
+    on to the next address without asking here again.
+
 Audit
     Every POST that is let through is recorded (method, origin + path, reason code). Never the
     query string and never the body.
@@ -33,17 +40,20 @@ Sites (WB6)
 from __future__ import annotations
 
 import posixpath
+import re
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import SplitResult, unquote, urlsplit
 
 from playwright.sync_api import BrowserContext, Locator, Page
+from playwright.sync_api import Error as PlaywrightError
 
 from web_pilot.flow import matches_danger_keyword
+from web_pilot.query_post import QueryPost, which
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 LOGIN_WINDOW_SECONDS = 30.0
@@ -122,6 +132,9 @@ class LoginPolicy:
         self._paths: frozenset[str] = frozenset()
         self._opened_at: float | None = None
         self._used = 0
+        self._query_page: Page | None = None
+        self._queries: tuple[QueryPost, ...] = ()
+        self._inputs: dict[str, Any] = {}
 
     # -- login allowance -------------------------------------------------------------------
     def arm(
@@ -200,6 +213,22 @@ class LoginPolicy:
             self.allowed.append(AllowedRequest(m, record_target(url), code))
         return True
 
+    def confirmed(self, request: Any) -> QueryPost | None:
+        """The query that a person confirmed and that this request is; recorded when it is one."""
+        try:
+            if self._query_page is None or request.frame != self._query_page.main_frame:
+                return None
+        except PlaywrightError:  # it belongs to no page, or to one that is only being opened
+            return None
+        at = which(self._queries, request, self._inputs)
+        if at is None:
+            return None
+        with self._lock:
+            self.allowed.append(
+                AllowedRequest("POST", record_target(str(request.url)), "CONFIRMED_QUERY")
+            )
+        return self._queries[at]
+
     def _decide(self, method: str, url: str) -> tuple[str | None, str]:
         with self._lock:
             if self._mode is None or self._opened_at is None:
@@ -247,6 +276,9 @@ def install_readonly_guard(
         url = str(request.url)
         if method in SAFE_METHODS:
             route.continue_()
+        elif (query := policy.confirmed(request)) is not None:
+            # A body that cannot be seen looks like none. So "none" is made sure of.
+            route.continue_(**({"post_data": b""} if query.kind == "none" else {}))
         elif (in_login_step[0] or policy.in_human_window) and policy.allows(method, url):
             route.continue_()
         else:
@@ -256,6 +288,34 @@ def install_readonly_guard(
 
     context.route("**/*", _guard)
     return policy
+
+
+def allow_queries(page: Page, queries: tuple[QueryPost, ...], inputs: Mapping[str, Any]) -> None:
+    """Let ``page`` send the confirmed queries of its flow, but never follow a redirect of one.
+
+    A route handler is not asked again for the next hop, so the browser itself is told to hold the
+    answers from these addresses. Only then may a query go out.
+    """
+    policy = policy_for(page.context)
+    if policy is None or not queries:
+        return
+    cdp = page.context.new_cdp_session(page)
+
+    def held(event: dict[str, Any]) -> None:
+        method, url = str(event["request"]["method"]), str(event["request"]["url"])
+        redirected = 300 <= int(event.get("responseStatusCode") or 0) < 400
+        if redirected and method.upper() not in SAFE_METHODS:
+            policy.refuse(method, url, "a confirmed query was redirected")
+            fail = {"requestId": event["requestId"], "errorReason": "BlockedByClient"}
+            cdp.send("Fetch.failRequest", fail)
+        else:
+            cdp.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+
+    cdp.on("Fetch.requestPaused", held)
+    urls = {re.sub(r"([*?\\])", r"\\\1", query.url) + "*" for query in queries}
+    patterns = [{"urlPattern": url, "requestStage": "Response"} for url in sorted(urls)]
+    cdp.send("Fetch.enable", {"patterns": patterns})
+    policy._query_page, policy._queries, policy._inputs = page, queries, dict(inputs)
 
 
 def arm_login(
