@@ -301,7 +301,7 @@ TOKENS = r"""
 
 PARTS = r"""
 *, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
+html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; scroll-padding-top: calc(var(--topbar-h) + 20px); }
 body { margin: 0; min-height: 100vh; font-family: var(--font-sans); font-size: var(--fs-15); line-height: var(--lh); color: var(--text-1);
   background: var(--bg-page); -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; overflow-wrap: break-word; }
 h1, h2, h3, h4, p { margin: 0; }

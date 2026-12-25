@@ -177,6 +177,19 @@ def test_every_page_of_the_workbench(tmp_path: Path, browser: Browser) -> None:
         page.goto(HOST + path)
         assert says in page.content(), what
         look(page, what)
+
+    # The bar at the top stays; what a link leads to must not end up behind it.
+    page.set_viewport_size({"width": 1280, "height": 400})
+    page.goto(HOST + "/")
+    page.get_by_role("link", name="修复提案").click()
+    page.wait_for_function("scrollY > 0")
+    under = "(e) => e.getBoundingClientRect().top - document.querySelector('.topbar').offsetHeight"
+    assert page.locator("#proposals h2").evaluate(under) >= 0
+    # The states of every list end where its buttons end.
+    ends = page.locator(".lrow > :last-child").evaluate_all(
+        "(all) => all.map((e) => Math.round(e.getBoundingClientRect().right))"
+    )
+    assert len(set(ends)) == 1, ends
     served = empty
     page.goto(HOST + "/")
     assert "还没有运行记录" in page.content()
@@ -185,6 +198,26 @@ def test_every_page_of_the_workbench(tmp_path: Path, browser: Browser) -> None:
 
     # A program still gets what it got before.
     assert client.get("/runs/none").json() == {"detail": "run not found"}
+
+
+def test_what_went_wrong_is_said_in_words(tmp_path: Path) -> None:
+    root = tmp_path / "full"
+    client = workbench(root)
+    person = {"accept": "text/html", "origin": "http://testserver"}
+    token = {"csrf_token": client.app.state.csrf_token}  # type: ignore[attr-defined]
+
+    def press(proposal: str, action: str) -> str:
+        return str(client.post(f"/proposals/{proposal}/{action}", headers=person, data=token).text)
+
+    assert "流程文件又改过" in press("p-1", "accept")
+    assert "已经处理过" in press("p-2", "reject")
+    (root / "flows" / "a.yaml").unlink()
+    gone = press("p-1", "accept")
+    assert "流程文件已经不在" in gone and "网址可能抄错了" not in gone
+
+    (root / "runs" / "run-1-passed.json").write_text("{", encoding="utf-8")
+    broken = client.get("/runs/run-1-passed", headers=person)
+    assert broken.status_code == 500 and "记录文件坏了" in broken.text
 
 
 BAR = """([mode, extra]) => {

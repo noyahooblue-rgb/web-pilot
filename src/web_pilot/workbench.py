@@ -148,8 +148,9 @@ def _section(anchor: str, title: str, inner: str, count: int | None = None) -> s
 def _row(name: str, sub: str, state: str, link: str = "", link_text: str = "") -> str:
     """One line of a list. ``sub`` and ``state`` are HTML."""
     button = f'<a class="btn btn-sm" href="{_esc(link)}">{_esc(link_text)}</a>' if link else ""
+    columns = "minmax(0,1fr) auto auto" if link else "minmax(0,1fr) auto"
     return (
-        '<div class="lrow" style="grid-template-columns:minmax(0,1fr) auto auto">'
+        f'<div class="lrow" style="grid-template-columns:{columns}">'
         f'<div><b class="fname">{_esc(name)}</b><div class="sub">{sub}</div></div>'
         f"{state}{button}</div>"
     )
@@ -215,6 +216,33 @@ class WorkbenchConfig:
     on_human_continue: Callable[[str], None] | None = None
 
 
+_NO_FLOW = "matching flow file not found"
+_BROKEN = "the record of this run cannot be read"
+_CHANGED = "flow file changed since proposal was created; refusing to overwrite"
+#: What a person reads instead of the words for programs.
+_WHY_NOT = {
+    _NO_FLOW: "要改的流程文件已经不在这台电脑上，没有采纳。把文件放回原处，再打开提案采纳。",
+    _BROKEN: "这次运行的记录文件坏了，读不出来。可以重新运行一次，其他记录不受影响。",
+    "invalid run record": "这次运行的记录文件坏了，读不出来。可以重新运行一次，其他记录不受影响。",
+    _CHANGED: "提案生成以后，流程文件又改过，没有采纳。请按现在的流程重新运行，生成新的提案。",
+}
+
+
+def _why_not(status: int, detail: str) -> str:
+    """The reason, for a person."""
+    if "is not pending" in detail:
+        return "这份提案已经处理过，这次没有再改。请回到首页看它现在的状态。"
+    if detail in _WHY_NOT:
+        return _WHY_NOT[detail]
+    if status == 400:
+        return f"请把这句话发给管理员：{detail}"
+    general = {
+        404: "网址可能抄错了，或者记录已经不在这台电脑上。",
+        403: "页面可能已经过期，请回到首页重新打开再操作。",
+    }
+    return general.get(status, detail)
+
+
 def _code(rec: dict[str, Any]) -> str:
     """The reason code of a run, when there is something to explain."""
     code = str(rec.get("reason", ""))
@@ -263,15 +291,15 @@ def create_workbench_app(
         if "text/html" not in request.headers.get("accept", ""):
             return await http_exception_handler(request, exc)
         titles = {404: "没有这个页面", 403: "这次操作没有执行", 400: "没有做成"}
-        texts = {
-            404: "网址可能抄错了，或者记录已经不在这台电脑上。",
-            403: "页面可能已经过期，请回到首页重新打开再操作。",
-        }
+        title = titles.get(exc.status_code, "打不开这个页面")
+        if exc.detail == _NO_FLOW:
+            title = titles[400]
+        text = _why_not(exc.status_code, str(exc.detail))
         body = (
             '<section class="empty problem">'
             f'<span class="art">{_icon("alert-circle")}</span>'
-            f"<h1>{titles.get(exc.status_code, '打不开这个页面')}</h1>"
-            f"<p>{_esc(texts.get(exc.status_code, exc.detail))}</p>"
+            f"<h1>{title}</h1>"
+            f"<p>{_esc(text)}</p>"
             '<a class="btn btn-primary" href="/">回到首页</a></section>'
         )
         return HTMLResponse(_render_page("出错了", body), status_code=exc.status_code)
@@ -328,7 +356,10 @@ def create_workbench_app(
         p = cfg.runs_dir / f"{safe}.json"
         if not p.exists():
             raise HTTPException(status_code=404, detail="run not found")
-        data = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=_BROKEN) from exc
         if not isinstance(data, dict):
             raise HTTPException(status_code=404, detail="invalid run record")
         return p, data
@@ -603,7 +634,7 @@ def create_workbench_app(
         pp, prop = _load_proposal_by_id(proposal_id)
         flow_path = _find_flow_path(prop.flow_name)
         if flow_path is None:
-            raise HTTPException(status_code=404, detail="matching flow file not found")
+            raise HTTPException(status_code=404, detail=_NO_FLOW)
         try:
             accept_proposal(pp, flow_path)
         except Exception as exc:
