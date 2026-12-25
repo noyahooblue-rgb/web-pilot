@@ -708,3 +708,36 @@ def test_what_was_not_confirmed_is_told_though_the_address_is_the_same(site: Any
         on_page=person,
     )
     assert demo.writes == [f"POST {base}/api/gw"]
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        "<a href='/cas/login?ticket=FAKE-TICKET' style='position:fixed;inset:0;z-index:9'>x</a>",
+        "<iframe src='/cas/login?ticket=FAKE-TICKET'"
+        " style='position:fixed;inset:0;width:100%;height:100%;z-index:9'></iframe>",
+        "",
+    ],
+)
+def test_an_error_about_a_click_shows_nothing_of_the_page(
+    site: Any, tmp_path: Path, over: str
+) -> None:
+    """What lies over a link, or the link itself, may hold the ticket of a sign-in."""
+    link = "<a id='l' href='/next?ticket=FAKE-TICKET'>go</a>"
+    if not over:
+        link = link.replace("<a ", "<a hidden ")
+    base, _ = site(f"<!doctype html><p>x</p>{link}{over}")
+    flow = {
+        "name": "d",
+        "version": 1,
+        "level": "readonly",
+        "sites": ["127.0.0.1"],
+        "steps": [
+            {"id": "o", "intent": "x", "action": "goto", "url": base},
+            {"id": "c", "intent": "x", "action": "click"}
+            | {"target": [{"strategy": "css", "value": "#l"}]},
+        ],
+    }
+    result = run(validate_flow_data(flow), {}, None, tmp_path, timeout_ms=1500)
+    assert result.status == "failed" and result.error
+    assert "FAKE" not in result.error and "FAKE" not in str([s.error for s in result.steps])

@@ -39,7 +39,7 @@ from web_pilot.load_proof import (
     split,
     templated,
 )
-from web_pilot.net_guard import SAFE_METHODS, record_target
+from web_pilot.net_guard import SAFE_METHODS
 from web_pilot.query_post import (
     Candidate,
     QueryPost,
@@ -257,7 +257,7 @@ def _go(page: Page, url: str) -> None:
         page.goto(url, wait_until="domcontentloaded", timeout=60_000)
     except Exception:
         # Not the original text: it has the whole address, sign-in tickets included.
-        raise DemonstrationError(f"打不开 {record_target(url)}，请检查网址和网络") from None
+        raise DemonstrationError(f"打不开 {shown_address(url)}，请检查网址和网络") from None
 
 
 def _wait(page: Page, session: _Session, timeout_s: float) -> None:
