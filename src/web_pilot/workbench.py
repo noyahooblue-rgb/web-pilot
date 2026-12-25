@@ -90,6 +90,31 @@ def _status_label(status: str) -> str:
     return mapping.get(status.lower(), status)
 
 
+#: Light or dark: as the computer says, until the person presses the button at the top.
+_THEME_KEEP = (
+    'try{var t=localStorage.getItem("wp-theme");if(t==="light"||t==="dark")'
+    'document.documentElement.setAttribute("data-theme",t)}catch(e){}'
+)
+_THEME_JS = """(() => {
+  const root = document.documentElement, button = document.getElementById("btn-theme");
+  const dark = () => root.dataset.theme ? root.dataset.theme === "dark"
+    : matchMedia("(prefers-color-scheme: dark)").matches;
+  const show = () => {
+    const label = dark() ? "切换到浅色模式" : "切换到深色模式";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.querySelector(".to-light").toggleAttribute("hidden", !dark());
+    button.querySelector(".to-dark").toggleAttribute("hidden", dark());
+  };
+  button.addEventListener("click", () => {
+    root.dataset.theme = dark() ? "light" : "dark";
+    try { localStorage.setItem("wp-theme", root.dataset.theme); } catch (e) { /* not kept */ }
+    show();
+  });
+  show();
+})();"""
+
+
 def _render_page(title: str, body: str) -> str:
     return (
         "<!doctype html>\n"
@@ -98,6 +123,7 @@ def _render_page(title: str, body: str) -> str:
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"  <title>{_esc(title)} · 流程工作台</title>\n"
+        f"  <script>{_THEME_KEEP}</script>\n"
         f"  <style>{TOKENS}{PARTS}</style>\n"
         "</head>\n"
         "<body>\n"
@@ -109,8 +135,12 @@ def _render_page(title: str, body: str) -> str:
         '      <a href="/#runs">运行记录</a>\n'
         '      <a href="/#proposals">修复提案</a>\n'
         "    </nav>\n"
+        '    <button id="btn-theme" class="btn btn-ghost btn-sm btn-icon" type="button" '
+        f'aria-label="切换深浅色"><span class="to-light" hidden>{_icon("sun")}</span>'
+        f'<span class="to-dark">{_icon("moon")}</span></button>\n'
         "  </div></header>\n"
         f'  <main class="container">{body}</main>\n'
+        f"  <script>{_THEME_JS}</script>\n"
         "</body>\n"
         "</html>\n"
     )
@@ -243,10 +273,29 @@ def _why_not(status: int, detail: str) -> str:
     return general.get(status, detail)
 
 
+#: The codes of ReasonCode in words. The code stays beside them, for whoever is asked for help.
+_REASONS = {
+    "PAGE_CHANGED": "网页变了",
+    "EXPECT_FAILED": "结果和预期不一样",
+    "SITE_BLOCKED": "网站不在允许范围内",
+    "DANGER_BLOCKED": "拦下了可能改动数据的操作",
+    "HUMAN_NEEDED": "需要人处理",
+    "TIMEOUT": "等太久没有反应",
+    "INVALID_FLOW": "流程文件不对",
+    "CREDENTIAL_ERROR": "登录信息有问题",
+    "INCOMPLETE": "列表可能没有读全",
+}
+
+
+def _reason(code: str) -> str:
+    words = _REASONS.get(code)
+    return f"{words}（{code}）" if words else code
+
+
 def _code(rec: dict[str, Any]) -> str:
-    """The reason code of a run, when there is something to explain."""
+    """The reason of a run, when there is something to explain."""
     code = str(rec.get("reason", ""))
-    return f"，原因码 {_esc(code)}" if code and code != "OK" else ""
+    return f"，原因：{_esc(_reason(code))}" if code and code != "OK" else ""
 
 
 def _source_html(prop: Any) -> str:
@@ -254,10 +303,11 @@ def _source_html(prop: Any) -> str:
     if prop.source == "heuristic":
         score = f"{prop.score:.2f}" if prop.score is not None else "?"
         return (
-            '<span class="cap" data-tone="pending">source=heuristic</span> '
+            '<span class="cap" data-tone="pending" title="source=heuristic">按相似度猜的</span> '
             f"相似度 {_esc(score)}：未调用模型，由名称相似度预匹配得出，请对照截图确认后再采纳"
         )
-    return f'<span class="cap" data-tone="idle">source={_esc(prop.source)}</span>'
+    words = "模型给出的" if prop.source == "model" else _esc(prop.source)
+    return f'<span class="cap" data-tone="idle" title="source={_esc(prop.source)}">{words}</span>'
 
 
 def create_workbench_app(
@@ -616,7 +666,7 @@ def create_workbench_app(
                 "why",
                 "为什么要改",
                 '<dl class="facts">'
-                f"<dt>失败的步骤</dt><dd>{_esc(prop.failed_step_id)}（{_esc(prop.failure_reason)}）</dd>"
+                f"<dt>失败的步骤</dt><dd>{_esc(prop.failed_step_id)}，{_esc(_reason(prop.failure_reason))}</dd>"
                 f"<dt>来源</dt><dd>{_source_html(prop)}</dd>"
                 f"<dt>说明</dt><dd>{_esc(prop.rationale)}</dd>"
                 f"<dt>自动验证</dt><dd>{_cap(prop.verification_status)} "

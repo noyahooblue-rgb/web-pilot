@@ -514,6 +514,8 @@ pre { margin: 0; padding: 14px 16px; border-radius: var(--r-ctl); background: va
 
 #: Icons by name: what is drawn inside a 24 x 24 square.
 ICONS = {
+    "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
+    "moon": '<path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z"/>',
     "ship": '<path d="M12 3v12m0-12l-4.5 4.5M12 3l4.5 4.5M4.5 20.5h15"/>',
     "check": '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
     "alert-triangle": '<path d="M12 4L2.8 20h18.4zM12 10v4.5m0 3v.01"/>',

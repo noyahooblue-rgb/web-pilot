@@ -178,6 +178,16 @@ def test_every_page_of_the_workbench(tmp_path: Path, browser: Browser) -> None:
         assert says in page.content(), what
         look(page, what)
 
+    # The button for light and dark; the choice holds on the next page too.
+    page.emulate_media(color_scheme="light")
+    page.goto(HOST + "/")
+    page.get_by_role("button", name="切换到深色模式").click()
+    page.goto(HOST + "/proposals/p-1")
+    assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+    assert page.evaluate(MEASURE) == []
+    page.get_by_role("button", name="切换到浅色模式").click()
+    assert "source=" not in page.locator("body").inner_text()
+
     # The bar at the top stays; what a link leads to must not end up behind it.
     page.set_viewport_size({"width": 1280, "height": 400})
     page.goto(HOST + "/")
