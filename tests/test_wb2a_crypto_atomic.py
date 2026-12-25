@@ -4,6 +4,7 @@ forces the key-file backend, and every encrypted write is atomic."""
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -90,6 +91,38 @@ def test_state_write_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert state_file.read_bytes() == before
     assert v.load(now=1001.0) == _STATE
     assert [p.name for p in state_file.parent.iterdir()] == ["state.enc"], "no temp file left"
+
+
+def test_a_full_disk_keeps_the_sign_in_that_was_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v = _vault(tmp_path)
+    v.save(_STATE, now=1000.0)
+
+    def _full(_fd: int) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", _full)
+    with pytest.raises(OSError):
+        v.save({"cookies": []}, now=2000.0)
+    monkeypatch.undo()
+    assert v.load(now=1001.0) == _STATE
+    assert [p.name for p in (tmp_path / "data").iterdir()] == ["state.enc"], "no temp file left"
+
+
+@pytest.mark.parametrize("damage", ["empty", "zeros", "half"])
+def test_a_damaged_sign_in_only_means_signing_in_again(tmp_path: Path, damage: str) -> None:
+    """After a power cut or a bad copy the person signs in again; nothing has to be repaired."""
+    v = _vault(tmp_path)
+    v.save(_STATE, now=1000.0)
+    state_file = tmp_path / "data" / "state.enc"
+    good = state_file.read_bytes()
+    state_file.write_bytes(
+        {"empty": b"", "zeros": b"\0" * len(good), "half": good[: len(good) // 2]}[damage]
+    )
+    assert v.load(now=1001.0) is None
+    v.save(_STATE, now=1002.0)
+    assert v.load(now=1003.0) == _STATE
 
 
 def test_credential_store_write_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
