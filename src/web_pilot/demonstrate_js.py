@@ -307,7 +307,24 @@ _WATCH_JS = r"""
 
   // ---- the bar -----------------------------------------------------------------------------
 
-  const BUTTON = 'padding:6px 14px;border:0;border-radius:6px;background:#ffd166;color:#12325b;font:inherit;cursor:pointer;flex:none';
+  // The dark strip of ReleasePilot (its docs/design-system.md). Everything is set on the elements:
+  // the page may forbid style sheets. White is what is usually pressed;
+  // when the person is to press something on the page instead, no button is white.
+  const LOOK = { main: ['#fff', '#0d1b3e', '#dfe6f7'], other: ['#2f3b5b', '#fff', '#435074'], quiet: ['transparent', '#b9c6e6', '#2f3b5b'] };
+  function pill(title, look, action) {
+    const b = document.createElement('button'), [back, words, over] = LOOK[look];
+    b.type = 'button';
+    b.textContent = title;
+    b.style.cssText = 'height:40px;padding:0 18px;border:0;border-radius:999px;font:inherit;font-weight:600;'
+      + `white-space:nowrap;cursor:pointer;flex:none;background:${back};color:${words}`;
+    b.onpointerenter = () => { b.style.background = over; };
+    b.onpointerleave = () => { b.style.background = back; };
+    b.onfocus = () => { if (b.matches(':focus-visible')) b.style.outline = '3px solid #9ecbff'; };
+    b.onblur = () => { b.style.outline = ''; };
+    b.onclick = action;
+    return b;
+  }
+
   const BAR = {
     signin: ['请在这个窗口里登录，登录好以后点右边', ['登录好了', 'done']],
     walk: ['正在录制：照平时那样走到要读的列表', ['到了，选表格', 'table']],
@@ -324,16 +341,30 @@ _WATCH_JS = r"""
   function postList(list) {
     const tick = (where, text, name) => {
       const label = document.createElement('label'), box = document.createElement('input');
-      label.style.cssText = 'cursor:pointer';
+      const place = document.createElement('span'), mark = document.createElement('span');
+      label.style.cssText = 'display:flex;gap:10px;align-items:flex-start;padding:4px 0;cursor:pointer';
+      place.style.cssText = 'position:relative;flex:none;width:22px;height:22px';
       box.type = 'checkbox';
       box.setAttribute('aria-label', name);
-      label.append(box, text);
+      box.style.cssText = 'appearance:none;width:22px;height:22px;margin:0;border:0;border-radius:7px;cursor:pointer;'
+        + 'box-shadow:inset 0 0 0 1.5px #b9c6e6';
+      mark.style.cssText = 'position:absolute;left:8px;top:4px;width:5px;height:10px;border:solid #0d1b3e;'
+        + 'border-width:0 2.5px 2.5px 0;transform:rotate(45deg);pointer-events:none;display:none';
+      box.onchange = () => {
+        box.style.background = box.checked ? '#fff' : 'transparent';
+        mark.style.display = box.checked ? 'block' : 'none';
+      };
+      const words = document.createElement('span');
+      words.style.minWidth = '0';
+      words.append(text);
+      place.append(box, mark);
+      label.append(place, words);
       where.append(label);
       return box;
     };
     const boxes = posts.map(post => {
       const part = document.createElement('div');
-      part.style.cssText = 'margin-top:10px;padding-top:8px;border-top:1px solid #4a6a94';
+      part.style.cssText = 'margin-top:12px;padding-top:12px;border-top:1px solid #35425f';
       list.append(part);
       if (post.reason) {
         part.append(`${post.address}\n不能放行：${post.reason}`);
@@ -344,22 +375,18 @@ _WATCH_JS = r"""
       const differ = [];
       for (const value of post.values) {
         const line = document.createElement('div');
-        line.style.paddingLeft = '22px';
+        line.style.cssText = 'padding-left:32px;color:#b9c6e6;font-size:13px';
         line.append(value.text);
         if (value.may) differ.push([value.no, tick(line, '每次都不同，不核对', `每次都不同 ${value.text}`)]);
         part.append(line);
       }
       return { no: post.no, only, differ };
     });
-    const ok = document.createElement('button');
-    ok.textContent = '勾好了';
-    ok.style.cssText = BUTTON;
-    ok.onclick = () => send({
+    return pill('勾好了', 'main', () => send({
       kind: 'posts',
       picks: boxes.filter(b => b && b.only.checked)
         .map(b => ({ no: b.no, differ: b.differ.filter(([, box]) => box.checked).map(([no]) => no) })),
-    });
-    return ok;
+    }));
   }
 
   function draw(note) {
@@ -367,34 +394,41 @@ _WATCH_JS = r"""
     if (!host || !host.isConnected) {
       host = document.createElement('div');
       host.attachShadow({ mode: 'open' });
-      host.style.cssText = 'all:initial;position:fixed;left:12px;bottom:12px;z-index:2147483647';
+      host.style.cssText = 'all:initial;position:fixed;left:16px;bottom:16px;z-index:2147483647';
       document.documentElement.appendChild(host);
     }
     const bar = document.createElement('div');
-    bar.style.cssText = 'display:flex;gap:12px;align-items:center;padding:10px 16px;border-radius:10px;'
-      + 'background:#12325b;color:#fff;font:15px/1.4 "Microsoft YaHei",sans-serif;box-shadow:0 2px 12px #0006';
+    // Much to read: the buttons go below it.
+    const long = mode === 'posts' || written.length > 0;
+    bar.style.cssText = `display:flex;flex-direction:${long ? 'column' : 'row'};gap:${long ? 16 : 14}px;align-items:${long ? 'stretch' : 'center'};`
+      + `box-sizing:border-box;max-width:min(${long ? 720 : 960}px,calc(100vw - 32px));padding:${long ? '22px 24px 18px' : '12px 14px 12px 20px'};border-radius:24px;`
+      + 'background:#0d1b3e;color:#fff;font:15px/1.55 "Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;box-shadow:0 12px 32px rgba(13,27,62,.36)';
     const [text, ...buttons] = BAR[mode] || BAR.done;
     const span = document.createElement('span');
-    span.style.cssText = 'white-space:pre-line;max-width:60vw;max-height:50vh;overflow:auto;overflow-wrap:anywhere';
+    span.style.cssText = 'flex:1 1 auto;min-width:0;white-space:pre-line;max-height:50vh;overflow:auto;overflow-wrap:anywhere';
     span.textContent = [note || text, ...written].join('\n');
-    bar.append(span);
-    if (mode === 'posts') bar.append(postList(span));
-    for (const [title, next] of buttons) {
-      const b = document.createElement('button');
-      b.textContent = title;
-      b.style.cssText = BUTTON;
-      b.onclick = () => send(next === 'secret' ? { kind: 'secret' } : { kind: 'mode', mode: next });
-      bar.append(b);
-    }
-    const move = document.createElement('button'); // it may cover what the person needs
-    move.textContent = '挪开';
-    move.style.cssText = 'border:0;background:none;color:#c9d8ec;font:inherit;cursor:pointer';
-    move.onclick = () => {
+    const acts = document.createElement('span');
+    acts.style.cssText = 'display:flex;gap:10px;align-items:center;flex:none;justify-content:flex-end';
+    const press = [];
+    if (mode === 'posts') press.push(postList(span));
+    for (const [title, next] of buttons)
+      press.push(pill(title, ['done', 'table'].includes(next) ? 'main' : 'other',
+        () => send(next === 'secret' ? { kind: 'secret' } : { kind: 'mode', mode: next })));
+    const move = pill('挪开', 'quiet', () => { // it may cover what the person needs
       const low = host.style.bottom !== 'auto';
-      host.style.bottom = low ? 'auto' : '12px';
-      host.style.top = low ? '12px' : 'auto';
-    };
-    bar.append(move);
+      host.style.bottom = low ? 'auto' : '16px';
+      host.style.top = low ? '16px' : 'auto';
+    });
+    // The usual button stands at the end of the line, as in every dialog of ReleasePilot.
+    acts.append(move, ...press.reverse());
+    if (mode === 'walk') {
+      const dot = document.createElement('span'); // recording
+      dot.style.cssText = 'width:10px;height:10px;border-radius:50%;background:#ff453a;flex:none';
+      if (!matchMedia('(prefers-reduced-motion: reduce)').matches)
+        dot.animate([{ opacity: 1 }, { opacity: 0.35 }, { opacity: 1 }], { duration: 1600, iterations: Infinity });
+      bar.append(dot);
+    }
+    bar.append(span, acts);
     host.shadowRoot.replaceChildren(bar);
   }
 

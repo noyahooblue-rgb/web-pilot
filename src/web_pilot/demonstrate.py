@@ -190,7 +190,9 @@ class _Session:
             self._confirm(event["picks"])
             self.mode = "check"
         elif kind == "secret":
-            self.problem = UNSUPPORTED["password"]
+            self.problem = (
+                "你说要写进流程的内容里有密码或口令，这次录制作废。请先登录，再重新录制"
+            )
             self.mode = "done"
         elif kind == "table":
             self.table = event

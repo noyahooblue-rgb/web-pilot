@@ -256,7 +256,7 @@ def test_a_typed_secret_can_be_taken_back(site: str, vault: EncryptedStorageStat
         page.get_by_role("heading").click()
         press_bar(page, "有，作废")
 
-    with pytest.raises(DemonstrationError, match="作废") as caught:
+    with pytest.raises(DemonstrationError, match="里有密码或口令，这次录制作废") as caught:
         show(site, vault, person)
     assert SECRET not in str(caught.value)
 

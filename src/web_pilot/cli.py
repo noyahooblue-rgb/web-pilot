@@ -294,7 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chain.add_argument("--headed", action="store_true")
     p_chain.set_defaults(func=_cmd_chain)
 
-    p_wb = sub.add_parser("workbench", help="Start the local Apple-style SSR workbench.")
+    p_wb = sub.add_parser("workbench", help="Start the local SSR workbench.")
     p_wb.add_argument("--flows-dir", required=True)
     p_wb.add_argument("--runs-dir", required=True)
     p_wb.add_argument("--proposals-dir", required=True)

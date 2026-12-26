@@ -26,6 +26,7 @@ from web_pilot.workbench import (
     save_run_record,
     validate_workbench_host,
 )
+from web_pilot.workbench_style import TOKENS
 
 _ORIGIN_HEADERS = {"Origin": "http://testserver"}
 
@@ -480,7 +481,7 @@ def test_workbench_pages_hitl_continue_and_proposal_accept_reject(tmp_path: Path
         assert r_idx.status_code == 200
         assert "流程工作台" in r_idx.text
         assert 'name="viewport"' in r_idx.text
-        assert "#FAF7F2" in r_idx.text
+        assert TOKENS in r_idx.text
         assert "demo-list-readonly" in r_idx.text
         assert hres.proposal.proposal_id in r_idx.text
 

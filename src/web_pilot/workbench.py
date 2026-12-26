@@ -1,8 +1,8 @@
-"""Optional Apple-style server-side rendered FastAPI workbench for web-pilot (W-08, R7).
+"""Optional server-side rendered FastAPI workbench for web-pilot (W-08, R7).
 
 Design & security rules:
-- Apple-inspired layout, warm porcelain/sand + sapphire/emerald/amber/crimson palette (no gray)
-- Chinese UI, mobile-readable at 390px viewport width
+- The look of VersionRelay and ReleasePilot (workbench_style.py), light and dark, no gray
+- Chinese UI
 - Loopback-only host binding (127.0.0.1, localhost, ::1)
 - CSRF token + same-origin Origin/Referer check on all POST write endpoints
 """
@@ -20,12 +20,15 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from web_pilot.engine import RunResult
 from web_pilot.flow import FlowDefinition, load_flow
 from web_pilot.healer import HealProposal, accept_proposal, load_proposal, reject_proposal
 from web_pilot.sanitize import sanitize_error
+from web_pilot.workbench_style import ICONS, PARTS, TOKENS
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -47,255 +50,32 @@ def validate_workbench_host(host: str) -> str:
     return cleaned
 
 
-_BASE_CSS = """
-:root {
-  --bg-canvas: #FAF7F2;
-  --bg-card: #FFFDF9;
-  --bg-tint: #F2ECE1;
-  --border-warm: #E3D9C8;
-  --ink-primary: #182230;
-  --ink-secondary: #44556B;
-  --accent-blue: #0071E3;
-  --accent-blue-hover: #005BB5;
-  --ok-fg: #16794F;
-  --ok-bg: #E6F5EE;
-  --warn-fg: #A85D0E;
-  --warn-bg: #FDF2E3;
-  --err-fg: #BE2D25;
-  --err-bg: #FCEAE8;
-  --hitl-fg: #4E46B4;
-  --hitl-bg: #ECEBFF;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: var(--bg-canvas);
-  color: var(--ink-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
-               "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  line-height: 1.55;
-  -webkit-font-smoothing: antialiased;
-}
-header.topbar {
-  position: sticky;
-  top: 0;
-  z-index: 10;
-  background: rgba(255, 253, 249, 0.92);
-  backdrop-filter: blur(14px);
-  border-bottom: 1px solid var(--border-warm);
-  padding: 14px 20px;
-}
-.topbar-inner {
-  max-width: 1040px;
-  margin: 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.brand {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--ink-primary);
-  text-decoration: none;
-}
-.brand span {
-  color: var(--accent-blue);
-  font-weight: 600;
-  font-size: 13px;
-  margin-left: 8px;
-}
-nav.navlinks {
-  display: flex;
-  gap: 16px;
-  font-size: 14px;
-}
-nav.navlinks a {
-  color: var(--ink-secondary);
-  text-decoration: none;
-  font-weight: 500;
-}
-nav.navlinks a:hover { color: var(--accent-blue); }
-main.container {
-  max-width: 1040px;
-  margin: 0 auto;
-  padding: 24px 16px 56px;
-}
-h1 {
-  font-size: 26px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  margin: 0 0 8px;
-}
-h2 {
-  font-size: 19px;
-  font-weight: 650;
-  margin: 28px 0 12px;
-}
-.subtitle {
-  color: var(--ink-secondary);
-  font-size: 14px;
-  margin: 0 0 20px;
-}
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  gap: 16px;
-}
-.card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-warm);
-  border-radius: 16px;
-  padding: 18px;
-  box-shadow: 0 2px 10px rgba(24, 34, 48, 0.04);
-}
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-}
-.card-title {
-  font-size: 16px;
-  font-weight: 650;
-  margin: 0;
-  word-break: break-word;
-}
-.meta {
-  font-size: 13px;
-  color: var(--ink-secondary);
-  margin: 4px 0;
-  word-break: break-word;
-}
-.badge {
-  display: inline-block;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.badge-ok { background: var(--ok-bg); color: var(--ok-fg); }
-.badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
-.badge-err { background: var(--err-bg); color: var(--err-fg); }
-.badge-hitl { background: var(--hitl-bg); color: var(--hitl-fg); }
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 44px;
-  padding: 10px 18px;
-  border-radius: 12px;
-  border: none;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  text-decoration: none;
-  transition: background 0.15s ease;
-}
-.btn-primary { background: var(--accent-blue); color: #FFFDF9; }
-.btn-primary:hover { background: var(--accent-blue-hover); }
-.btn-danger { background: var(--err-fg); color: #FFFDF9; }
-.btn-soft {
-  background: var(--bg-tint);
-  color: var(--ink-primary);
-  border: 1px solid var(--border-warm);
-}
-.actions {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-top: 14px;
-}
-.timeline {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.shot-row {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
-  margin-top: 12px;
-}
-.shot-box {
-  background: var(--bg-tint);
-  border: 1px solid var(--border-warm);
-  border-radius: 12px;
-  padding: 10px;
-}
-.shot-box img {
-  width: 100%;
-  height: auto;
-  border-radius: 8px;
-  display: block;
-  border: 1px solid var(--border-warm);
-}
-.shot-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-  margin-bottom: 6px;
-}
-pre.code {
-  background: var(--bg-tint);
-  border: 1px solid var(--border-warm);
-  border-radius: 12px;
-  padding: 12px;
-  font-size: 12px;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-  margin: 10px 0 0;
-}
-.banner-hitl {
-  background: var(--hitl-bg);
-  border: 1px solid var(--hitl-fg);
-  border-radius: 16px;
-  padding: 16px 18px;
-  margin-bottom: 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.diff-list {
-  margin: 8px 0 0;
-  padding-left: 18px;
-  font-size: 13px;
-}
-@media (max-width: 600px) {
-  h1 { font-size: 22px; }
-  .grid { grid-template-columns: 1fr; }
-  .shot-row { grid-template-columns: 1fr; }
-  .btn { width: 100%; }
-}
-"""
-
-
 def _esc(val: object) -> str:
     return html.escape(str(val), quote=True)
 
 
-def _badge_for_status(status: str) -> str:
+def _icon(name: str) -> str:
+    return f'<svg class="i" viewBox="0 0 24 24" aria-hidden="true">{ICONS[name]}</svg>'
+
+
+def _tone(status: str) -> str:
     s = status.lower()
-    if s in {"passed", "accepted", "readonly", "resumed"}:
-        return "badge-ok"
-    if s in {"human_needed", "human_marked"}:
-        return "badge-hitl"
-    if s in {"pending", "write"}:
-        return "badge-warn"
-    return "badge-err"
+    if s in {"passed", "accepted", "readonly", "resumed", "verified"}:
+        return "sealed"
+    if s in {"pending", "write", "human_needed", "human_marked"}:
+        return "pending"
+    return "danger"
+
+
+def _cap(status: str) -> str:
+    """The state in one word, in its colour."""
+    return f'<span class="cap" data-tone="{_tone(status)}">{_esc(_status_label(status))}</span>'
 
 
 def _status_label(status: str) -> str:
     mapping = {
         "passed": "通过",
+        "verified": "已验证",
         "failed": "失败",
         "blocked": "已拦截",
         "human_needed": "需人工介入",
@@ -310,6 +90,31 @@ def _status_label(status: str) -> str:
     return mapping.get(status.lower(), status)
 
 
+#: Light or dark: as the computer says, until the person presses the button at the top.
+_THEME_KEEP = (
+    'try{var t=localStorage.getItem("wp-theme");if(t==="light"||t==="dark")'
+    'document.documentElement.setAttribute("data-theme",t)}catch(e){}'
+)
+_THEME_JS = """(() => {
+  const root = document.documentElement, button = document.getElementById("btn-theme");
+  const dark = () => root.dataset.theme ? root.dataset.theme === "dark"
+    : matchMedia("(prefers-color-scheme: dark)").matches;
+  const show = () => {
+    const label = dark() ? "切换到浅色模式" : "切换到深色模式";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.querySelector(".to-light").toggleAttribute("hidden", !dark());
+    button.querySelector(".to-dark").toggleAttribute("hidden", dark());
+  };
+  button.addEventListener("click", () => {
+    root.dataset.theme = dark() ? "light" : "dark";
+    try { localStorage.setItem("wp-theme", root.dataset.theme); } catch (e) { /* not kept */ }
+    show();
+  });
+  show();
+})();"""
+
+
 def _render_page(title: str, body: str) -> str:
     return (
         "<!doctype html>\n"
@@ -317,23 +122,75 @@ def _render_page(title: str, body: str) -> str:
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        f"  <title>{_esc(title)} · web-pilot 工作台</title>\n"
-        f"  <style>{_BASE_CSS}</style>\n"
+        f"  <title>{_esc(title)} · 流程工作台</title>\n"
+        f"  <script>{_THEME_KEEP}</script>\n"
+        f"  <style>{TOKENS}{PARTS}</style>\n"
         "</head>\n"
         "<body>\n"
-        '  <header class="topbar">\n'
-        '    <div class="topbar-inner">\n'
-        '      <a class="brand" href="/">web-pilot <span>本地工作台</span></a>\n'
-        '      <nav class="navlinks">\n'
-        '        <a href="/#flows">流程列表</a>\n'
-        '        <a href="/#runs">运行记录</a>\n'
-        '        <a href="/#proposals">自愈提案</a>\n'
-        "      </nav>\n"
-        "    </div>\n"
-        "  </header>\n"
+        '  <header class="topbar"><div class="container">\n'
+        f'    <a class="brand" href="/"><span class="brand-mark">{_icon("monitor")}</span>'
+        "流程工作台</a>\n"
+        '    <nav class="nav" aria-label="主导航">\n'
+        '      <a href="/#flows">流程</a>\n'
+        '      <a href="/#runs">运行记录</a>\n'
+        '      <a href="/#proposals">修复提案</a>\n'
+        "    </nav>\n"
+        '    <button id="btn-theme" class="btn btn-ghost btn-sm btn-icon" type="button" '
+        f'aria-label="切换深浅色"><span class="to-light" hidden>{_icon("sun")}</span>'
+        f'<span class="to-dark">{_icon("moon")}</span></button>\n'
+        "  </div></header>\n"
         f'  <main class="container">{body}</main>\n'
+        f"  <script>{_THEME_JS}</script>\n"
         "</body>\n"
         "</html>\n"
+    )
+
+
+def _head(title: str, meta: list[str], *, is_name: bool = False) -> str:
+    """The large heading of a page. ``meta``: what stands below it, as HTML."""
+    small = ' class="is-long"' if is_name else ""
+    below = "".join(f"<span>{m}</span>" for m in meta)
+    return (
+        f'<header class="page-head"><div><h1{small}>{_esc(title)}</h1>'
+        f'<p class="meta">{below}</p></div></header>'
+    )
+
+
+def _strip(phase: str, icon: str, title: str, text: str, actions: str = "") -> str:
+    """The dark strip: what is to be done now."""
+    return (
+        f'<section class="pub-strip" data-phase="{phase}"><div class="strip-main">'
+        f'<span class="strip-mark">{_icon(icon)}</span>'
+        f'<div class="grow"><h2>{_esc(title)}</h2><p>{_esc(text)}</p></div>'
+        f'<div class="strip-acts">{actions}</div></div></section>'
+    )
+
+
+def _section(anchor: str, title: str, inner: str, count: int | None = None) -> str:
+    number = f'<span class="count">{count}</span>' if count is not None else ""
+    return (
+        f'<section class="section" id="{anchor}">'
+        f'<div class="section-head"><h2>{_esc(title)}</h2>{number}</div>'
+        f"{inner}</section>"
+    )
+
+
+def _row(name: str, sub: str, state: str, link: str = "", link_text: str = "") -> str:
+    """One line of a list. ``sub`` and ``state`` are HTML."""
+    button = f'<a class="btn btn-sm" href="{_esc(link)}">{_esc(link_text)}</a>' if link else ""
+    columns = "minmax(0,1fr) auto auto" if link else "minmax(0,1fr) auto"
+    return (
+        f'<div class="lrow" style="grid-template-columns:{columns}">'
+        f'<div><b class="fname">{_esc(name)}</b><div class="sub">{sub}</div></div>'
+        f"{state}{button}</div>"
+    )
+
+
+def _shot(address: str, text: str) -> str:
+    label = _esc(text)
+    return (
+        f"<figure><figcaption>{label}</figcaption>"
+        f'<img src="{_esc(address)}" alt="{label}"></figure>'
     )
 
 
@@ -389,15 +246,68 @@ class WorkbenchConfig:
     on_human_continue: Callable[[str], None] | None = None
 
 
+_NO_FLOW = "matching flow file not found"
+_BROKEN = "the record of this run cannot be read"
+_CHANGED = "flow file changed since proposal was created; refusing to overwrite"
+#: What a person reads instead of the words for programs.
+_WHY_NOT = {
+    _NO_FLOW: "要改的流程文件已经不在这台电脑上，没有采纳。把文件放回原处，再打开提案采纳。",
+    _BROKEN: "这次运行的记录文件坏了，读不出来。可以重新运行一次，其他记录不受影响。",
+    "invalid run record": "这次运行的记录文件坏了，读不出来。可以重新运行一次，其他记录不受影响。",
+    _CHANGED: "提案生成以后，流程文件又改过，没有采纳。请按现在的流程重新运行，生成新的提案。",
+}
+
+
+def _why_not(status: int, detail: str) -> str:
+    """The reason, for a person."""
+    if "is not pending" in detail:
+        return "这份提案已经处理过，这次没有再改。请回到首页看它现在的状态。"
+    if detail in _WHY_NOT:
+        return _WHY_NOT[detail]
+    if status == 400:
+        return f"请把这句话发给管理员：{detail}"
+    general = {
+        404: "网址可能抄错了，或者记录已经不在这台电脑上。",
+        403: "页面可能已经过期，请回到首页重新打开再操作。",
+    }
+    return general.get(status, detail)
+
+
+#: The codes of ReasonCode in words. The code stays beside them, for whoever is asked for help.
+_REASONS = {
+    "PAGE_CHANGED": "网页变了",
+    "EXPECT_FAILED": "结果和预期不一样",
+    "SITE_BLOCKED": "网站不在允许范围内",
+    "DANGER_BLOCKED": "拦下了可能改动数据的操作",
+    "HUMAN_NEEDED": "需要人处理",
+    "TIMEOUT": "等太久没有反应",
+    "INVALID_FLOW": "流程文件不对",
+    "CREDENTIAL_ERROR": "登录信息有问题",
+    "INCOMPLETE": "列表可能没有读全",
+}
+
+
+def _reason(code: str) -> str:
+    words = _REASONS.get(code)
+    return f"{words}（{code}）" if words else code
+
+
+def _code(rec: dict[str, Any]) -> str:
+    """The reason of a run, when there is something to explain."""
+    code = str(rec.get("reason", ""))
+    return f"，原因：{_esc(_reason(code))}" if code and code != "OK" else ""
+
+
 def _source_html(prop: Any) -> str:
     """Where the proposal came from. A heuristic one is marked loudly and shows its score."""
     if prop.source == "heuristic":
         score = f"{prop.score:.2f}" if prop.score is not None else "?"
         return (
-            '<span class="badge badge-warn">source=heuristic</span> '
+            '<span class="cap" data-tone="pending" title="source=heuristic">按相似度猜的</span> '
             f"相似度 {_esc(score)}：未调用模型，由名称相似度预匹配得出，请对照截图确认后再采纳"
         )
-    return f'<span class="badge">source={_esc(prop.source)}</span>'
+    words = "模型给出的" if prop.source == "model" else _esc(prop.source)
+    return f'<span class="cap" data-tone="idle" title="source={_esc(prop.source)}">{words}</span>'
 
 
 def create_workbench_app(
@@ -425,6 +335,25 @@ def create_workbench_app(
     app = FastAPI(title="web-pilot 工作台", docs_url=None, redoc_url=None)
     app.state.csrf_token = csrf_token
 
+    @app.exception_handler(StarletteHTTPException)
+    async def problem(request: Request, exc: StarletteHTTPException) -> Response:
+        """A person gets a page; a program gets what it got before."""
+        if "text/html" not in request.headers.get("accept", ""):
+            return await http_exception_handler(request, exc)
+        titles = {404: "没有这个页面", 403: "这次操作没有执行", 400: "没有做成"}
+        title = titles.get(exc.status_code, "打不开这个页面")
+        if exc.detail == _NO_FLOW:
+            title = titles[400]
+        text = _why_not(exc.status_code, str(exc.detail))
+        body = (
+            '<section class="empty problem">'
+            f'<span class="art">{_icon("alert-circle")}</span>'
+            f"<h1>{title}</h1>"
+            f"<p>{_esc(text)}</p>"
+            '<a class="btn btn-primary" href="/">回到首页</a></section>'
+        )
+        return HTMLResponse(_render_page("出错了", body), status_code=exc.status_code)
+
     async def _verify_write_request(request: Request) -> dict[str, list[str]]:
         """Enforce same-origin Origin/Referer header AND valid CSRF token on all POST routes."""
         expected_netloc = request.url.netloc.lower()
@@ -439,9 +368,8 @@ def create_workbench_app(
 
         raw_body = (await request.body()).decode("utf-8", errors="replace")
         form_data = urllib.parse.parse_qs(raw_body)
-        provided = (
-            (form_data.get("csrf_token") or [""])[0]
-            or request.headers.get("x-csrf-token", "")
+        provided = (form_data.get("csrf_token") or [""])[0] or request.headers.get(
+            "x-csrf-token", ""
         )
         if not provided or not hmac.compare_digest(provided, csrf_token):
             raise HTTPException(status_code=403, detail="invalid or missing CSRF token")
@@ -478,7 +406,10 @@ def create_workbench_app(
         p = cfg.runs_dir / f"{safe}.json"
         if not p.exists():
             raise HTTPException(status_code=404, detail="run not found")
-        data = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=_BROKEN) from exc
         if not isinstance(data, dict):
             raise HTTPException(status_code=404, detail="invalid run record")
         return p, data
@@ -505,182 +436,148 @@ def create_workbench_app(
         runs = _list_runs()
         proposals = _list_proposals()
 
-        flow_cards: list[str] = []
-        for fp, flow in flows:
-            lvl_cls = _badge_for_status(flow.level)
-            lvl_txt = _status_label(flow.level)
-            sites_txt = "、".join(flow.sites)
-            flow_cards.append(
-                '<article class="card">'
-                '<div class="card-head">'
-                f'<h3 class="card-title">{_esc(flow.name)}</h3>'
-                f'<span class="badge {lvl_cls}">{_esc(lvl_txt)}</span>'
-                "</div>"
-                f'<p class="meta">版本：v{flow.version} · 步骤数：{len(flow.steps)} 步</p>'
-                f'<p class="meta">文件：{_esc(fp.name)}</p>'
-                f'<p class="meta">白名单站点：{_esc(sites_txt)}</p>'
-                "</article>"
+        def rows(lines: list[str], nothing: str) -> str:
+            return (
+                f'<div class="rows">{"".join(lines)}</div>'
+                if lines
+                else f'<p class="muted">{nothing}</p>'
             )
-        flows_html = (
-            f'<div class="grid">{"".join(flow_cards)}</div>'
-            if flow_cards
-            else '<div class="card"><p class="meta">暂无已加载流程文件。</p></div>'
-        )
 
-        run_cards: list[str] = []
-        for rec in runs:
-            rid = str(rec["run_id"])
-            st = str(rec.get("status", "unknown"))
-            rc = str(rec.get("reason", ""))
-            run_cards.append(
-                '<article class="card">'
-                '<div class="card-head">'
-                f'<h3 class="card-title">{_esc(rec.get("flow_name", rid))}</h3>'
-                f'<span class="badge {_badge_for_status(st)}">{_esc(_status_label(st))}</span>'
-                "</div>"
-                f'<p class="meta">运行编号：{_esc(rid)} · 原因码：{_esc(rc)}</p>'
-                f'<p class="meta">模型调用：{int(rec.get("model_calls", 0))} 次 · '
-                f'步骤：{len(rec.get("steps", []))} 步</p>'
-                '<div class="actions">'
-                f'<a class="btn btn-primary" href="/runs/{_esc(rid)}">查看时间线与证据</a>'
-                "</div>"
-                "</article>"
-            )
-        runs_html = (
-            f'<div class="grid">{"".join(run_cards)}</div>'
-            if run_cards
-            else '<div class="card"><p class="meta">暂无运行记录。</p></div>'
+        flows_html = rows(
+            [
+                _row(
+                    flow.name,
+                    f"第 {flow.version} 版，{len(flow.steps)} 步，"
+                    f"只访问 {_esc('、'.join(flow.sites))}，文件 {_esc(fp.name)}",
+                    _cap(flow.level),
+                )
+                for fp, flow in flows
+            ],
+            "还没有流程文件。",
         )
-
-        prop_cards: list[str] = []
-        for prop in proposals:
-            prop_cards.append(
-                '<article class="card">'
-                '<div class="card-head">'
-                f'<h3 class="card-title">{_esc(prop.flow_name)} (v{prop.original_version}'
-                f" → v{prop.proposed_version})</h3>"
-                f'<span class="badge {_badge_for_status(prop.status)}">'
-                f"{_esc(_status_label(prop.status))}</span>"
-                "</div>"
-                f'<p class="meta">提案编号：{_esc(prop.proposal_id)} · '
-                f"失败步：{_esc(prop.failed_step_id)}</p>"
-                f'<p class="meta">{_source_html(prop)}</p>'
-                f'<p class="meta">说明：{_esc(prop.rationale or "页面元素变更自愈")}</p>'
-                '<div class="actions">'
-                f'<a class="btn btn-primary" href="/proposals/{_esc(prop.proposal_id)}">'
-                "审阅差异与截图</a>"
-                "</div>"
-                "</article>"
-            )
-        props_html = (
-            f'<div class="grid">{"".join(prop_cards)}</div>'
-            if prop_cards
-            else '<div class="card"><p class="meta">暂无待处理自愈提案。</p></div>'
+        runs_html = rows(
+            [
+                _row(
+                    str(rec.get("flow_name", rec["run_id"])),
+                    f"运行编号 {_esc(rec['run_id'])}，{len(rec.get('steps', []))} 步，"
+                    f"模型调用 {int(rec.get('model_calls', 0))} 次{_code(rec)}",
+                    _cap(str(rec.get("status", "unknown"))),
+                    f"/runs/{rec['run_id']}",
+                    "查看步骤和截图",
+                )
+                for rec in runs
+            ],
+            "还没有运行记录。",
+        )
+        props_html = rows(
+            [
+                _row(
+                    prop.flow_name,
+                    f"第 {prop.original_version} 版改到第 {prop.proposed_version} 版，"
+                    f"提案编号 {_esc(prop.proposal_id)}，失败的步骤 {_esc(prop.failed_step_id)}，"
+                    f"{_esc(prop.rationale or '网页元素有变化')}<br>{_source_html(prop)}",
+                    _cap(prop.status),
+                    f"/proposals/{prop.proposal_id}",
+                    "看差异和截图",
+                )
+                for prop in proposals
+            ],
+            "没有要处理的修复提案。",
         )
 
         body = (
-            "<h1>流程工作台</h1>"
-            '<p class="subtitle">确定性回放、人工介入续跑与自愈提案人工审阅'
-            "（全部数据均为本地脱敏记录）</p>"
-            f'<h2 id="flows">流程列表（{len(flows)}）</h2>{flows_html}'
-            f'<h2 id="runs">最近运行（{len(runs)}）</h2>{runs_html}'
-            f'<h2 id="proposals">自愈提案（{len(proposals)}）</h2>{props_html}'
+            _head(
+                "流程工作台",
+                [
+                    "照录好的步骤重做，需要人时停下来，改流程要人点头。记录只在这台电脑上，已经脱敏。"
+                ],
+            )
+            + _section("runs", "最近运行", runs_html, len(runs))
+            + _section("proposals", "修复提案", props_html, len(proposals))
+            + _section("flows", "流程", flows_html, len(flows))
         )
-        return HTMLResponse(_render_page("流程列表", body))
+        return HTMLResponse(_render_page("首页", body))
 
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
     def run_detail(run_id: str) -> HTMLResponse:
         _p, rec = _load_run(run_id)
         st = str(rec.get("status", "unknown"))
-        rc = str(rec.get("reason", ""))
-        banner = ""
+        strip = ""
         if st == "human_needed":
             if cfg.on_human_continue is not None:
-                hint = "请在可见浏览器中完成扫码/验证码/二次验证后，点击右侧按钮立即恢复执行。"
+                hint = (
+                    "请在打开的浏览器里完成扫码、验证码或二次验证，再点右边的按钮，会接着往下做。"
+                )
                 btn_label = "继续"
             else:
-                hint = (
-                    "当前未连接活跃运行进程：点击右侧按钮仅标记已人工处理，"
-                    "仅标记，需重新运行流程以继续执行。"
-                )
+                hint = "这次运行的程序已经不在了。点右边的按钮仅标记，需重新运行流程才会接着做。"
                 btn_label = "仅标记已处理（需重新运行）"
-            banner = (
-                '<div class="banner-hitl">'
-                "<div>"
-                "<strong>需要人工介入（HUMAN_NEEDED）</strong>"
-                f'<p class="meta" style="margin:4px 0 0">{_esc(hint)}</p>'
-                "</div>"
+            strip = _strip(
+                "turn",
+                "pen",
+                "需要人处理",
+                f"{hint}（HUMAN_NEEDED）",
                 f'<form method="post" action="/runs/{_esc(run_id)}/continue">'
                 f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
-                f'<button class="btn btn-primary" type="submit">{_esc(btn_label)}</button>'
-                "</form>"
-                "</div>"
+                f'<button class="btn btn-primary btn-lg" type="submit">{_esc(btn_label)}</button>'
+                "</form>",
             )
         elif st == "human_marked":
-            banner = (
-                '<div class="banner-hitl">'
-                "<div>"
-                "<strong>已标记人工处理（仅标记，需重新运行）</strong>"
-                '<p class="meta" style="margin:4px 0 0">'
-                "当前运行记录未关联活跃进程，请重新运行流程以继续。</p>"
-                "</div>"
-                "</div>"
+            strip = _strip("turn", "pen", "已标记人工处理", "仅标记，需重新运行流程才会接着做。")
+        elif _tone(st) == "danger":
+            strip = _strip(
+                "fault",
+                "alert-triangle",
+                f"这次运行{_status_label(st)}",
+                str(rec.get("error") or "请看下面出错的那一步。"),
             )
 
         step_items: list[str] = []
-        for s in rec.get("steps", []):
-            sst = str(s.get("status", ""))
-            src = str(s.get("reason", ""))
-            shots_html = ""
-            shot_boxes: list[str] = []
-            if s.get("screenshot_before"):
-                fn = Path(str(s["screenshot_before"])).name
-                shot_boxes.append(
-                    '<div class="shot-box">'
-                    '<div class="shot-label">执行前截图</div>'
-                    f'<img src="/media/run/{_esc(run_id)}/{_esc(fn)}" alt="执行前截图">'
-                    "</div>"
+        for n, s in enumerate(rec.get("steps", []), start=1):
+            shots = "".join(
+                _shot(
+                    f"/media/run/{urllib.parse.quote(run_id)}/{urllib.parse.quote(Path(str(s[key])).name)}",
+                    text,
                 )
-            if s.get("screenshot_after"):
-                fn = Path(str(s["screenshot_after"])).name
-                shot_boxes.append(
-                    '<div class="shot-box">'
-                    '<div class="shot-label">执行后截图</div>'
-                    f'<img src="/media/run/{_esc(run_id)}/{_esc(fn)}" alt="执行后截图">'
-                    "</div>"
+                for key, text in (
+                    ("screenshot_before", "执行前截图"),
+                    ("screenshot_after", "执行后截图"),
                 )
-            if shot_boxes:
-                shots_html = f'<div class="shot-row">{"".join(shot_boxes)}</div>'
-
-            excerpt = str(s.get("snapshot_excerpt", "")).strip()
-            excerpt_html = f'<pre class="code">{_esc(excerpt)}</pre>' if excerpt else ""
-            err_txt = str(s.get("error", "")).strip()
-            err_html = (
-                f'<p class="meta" style="color:var(--err-fg)">{_esc(err_txt)}</p>'
-                if err_txt
-                else ""
+                if s.get(key)
             )
-
+            excerpt = str(s.get("snapshot_excerpt", "")).strip()
+            err_txt = str(s.get("error", "")).strip()
             step_items.append(
-                '<article class="card">'
-                '<div class="card-head">'
-                f'<h3 class="card-title">{_esc(s.get("step_id", ""))} · '
-                f'{_esc(s.get("action", ""))}</h3>'
-                f'<span class="badge {_badge_for_status(sst)}">'
-                f"{_esc(_status_label(sst))} ({_esc(src)})</span>"
-                "</div>"
-                f'<p class="meta">耗时：{int(s.get("duration_ms", 0))} ms</p>'
-                f"{err_html}{excerpt_html}{shots_html}"
-                "</article>"
+                '<article class="step-item"><header>'
+                f"<h3>{n}. {_esc(s.get('step_id', ''))}</h3>{_cap(str(s.get('status', '')))}"
+                f'<span class="muted t13">{_esc(s.get("action", ""))}，'
+                f"{int(s.get('duration_ms', 0))} 毫秒{_code(s)}</span></header>"
+                + (f'<p class="err">{_esc(err_txt)}</p>' if err_txt else "")
+                + (f"<pre>{_esc(excerpt)}</pre>" if excerpt else "")
+                + (f'<div class="shots">{shots}</div>' if shots else "")
+                + "</article>"
             )
 
         body = (
-            '<p class="meta"><a href="/">← 返回流程列表</a></p>'
-            f'<h1>运行时间线：{_esc(rec.get("flow_name", run_id))}</h1>'
-            f'<p class="subtitle">运行编号：{_esc(run_id)} · 状态：{_esc(_status_label(st))} '
-            f"({_esc(rc)}) · 模型调用：{int(rec.get('model_calls', 0))} 次</p>"
-            f"{banner}"
-            f'<section class="timeline">{"".join(step_items)}</section>'
+            '<a class="back" href="/#runs">← 回到首页</a>'
+            + _head(
+                str(rec.get("flow_name", run_id)),
+                [
+                    _cap(st),
+                    f"运行编号 {_esc(run_id)}",
+                    f"模型调用 {int(rec.get('model_calls', 0))} 次{_code(rec)}",
+                ],
+                is_name=True,
+            )
+            + strip
+            + _section(
+                "steps",
+                "每一步",
+                f'<div class="stack">{"".join(step_items)}</div>'
+                if step_items
+                else '<p class="muted">没有步骤记录。</p>',
+                len(step_items),
+            )
         )
         return HTMLResponse(_render_page(f"运行 {run_id}", body))
 
@@ -706,77 +603,78 @@ def create_workbench_app(
     def proposal_detail(proposal_id: str) -> HTMLResponse:
         _p, prop = _load_proposal_by_id(proposal_id)
 
-        diff_rows: list[str] = []
-        for s in prop.diff_added:
-            diff_rows.append(f"<li><strong>新增步骤</strong>：{_esc(s)}</li>")
-        for s in prop.diff_modified:
-            diff_rows.append(f"<li><strong>修改步骤</strong>：{_esc(s)}</li>")
-        for s in prop.diff_removed:
-            diff_rows.append(f"<li><strong>移除步骤</strong>：{_esc(s)}</li>")
+        changes = [
+            (kind, step)
+            for kind, steps in (
+                ("新增", prop.diff_added),
+                ("修改", prop.diff_modified),
+                ("移除", prop.diff_removed),
+            )
+            for step in steps
+        ]
         diff_html = (
-            f'<ul class="diff-list">{"".join(diff_rows)}</ul>'
-            if diff_rows
-            else '<p class="meta">无步骤差异。</p>'
+            '<table class="data-table"><thead><tr><th>改动</th><th>步骤</th></tr></thead><tbody>'
+            + "".join(
+                f'<tr><td class="nowrap">{kind}</td><td>{_esc(step)}</td></tr>'
+                for kind, step in changes
+            )
+            + "</tbody></table>"
+            if changes
+            else '<p class="muted">步骤没有差异。</p>'
+        )
+        shots = "".join(
+            _shot(
+                f"/media/proposal/{urllib.parse.quote(proposal_id)}/{urllib.parse.quote(Path(name).name)}",
+                text,
+            )
+            for name, text in (
+                (prop.screenshot_before, "修复前"),
+                (prop.screenshot_after, "验证后"),
+            )
+            if name
         )
 
-        shot_boxes: list[str] = []
-        if prop.screenshot_before:
-            fn = Path(prop.screenshot_before).name
-            shot_boxes.append(
-                '<div class="shot-box">'
-                '<div class="shot-label">自愈前页面截图</div>'
-                f'<img src="/media/proposal/{_esc(proposal_id)}/{_esc(fn)}" alt="自愈前截图">'
-                "</div>"
-            )
-        if prop.screenshot_after:
-            fn = Path(prop.screenshot_after).name
-            shot_boxes.append(
-                '<div class="shot-box">'
-                '<div class="shot-label">验证后页面截图</div>'
-                f'<img src="/media/proposal/{_esc(proposal_id)}/{_esc(fn)}" alt="验证后截图">'
-                "</div>"
-            )
-        shots_html = f'<div class="shot-row">{"".join(shot_boxes)}</div>' if shot_boxes else ""
-
-        action_html = ""
+        strip = ""
         if prop.status == "pending":
-            action_html = (
-                '<div class="actions">'
-                f'<form method="post" action="/proposals/{_esc(proposal_id)}/accept">'
-                f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
-                '<button class="btn btn-primary" type="submit">采纳提案（版本号 +1）</button>'
-                "</form>"
-                f'<form method="post" action="/proposals/{_esc(proposal_id)}/reject">'
-                f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
+            token = f'<input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">'
+            strip = _strip(
+                "turn",
+                "pen",
+                "核对差异和截图，再决定",
+                "采纳后流程文件换成新的一版；驳回就保持原样。",
+                f'<form method="post" action="/proposals/{_esc(proposal_id)}/reject">{token}'
                 '<input type="hidden" name="reason" value="人工驳回">'
-                '<button class="btn btn-danger" type="submit">驳回提案</button>'
-                "</form>"
-                "</div>"
+                '<button class="btn btn-lg" type="submit">驳回提案</button></form>'
+                f'<form method="post" action="/proposals/{_esc(proposal_id)}/accept">{token}'
+                '<button class="btn btn-primary btn-lg" type="submit">'
+                "采纳提案（版本号 +1）</button></form>",
             )
 
         body = (
-            '<p class="meta"><a href="/">← 返回流程列表</a></p>'
-            f"<h1>自愈提案：{_esc(prop.flow_name)}</h1>"
-            f'<p class="subtitle">提案编号：{_esc(prop.proposal_id)} · '
-            f'状态：<span class="badge {_badge_for_status(prop.status)}">'
-            f"{_esc(_status_label(prop.status))}</span> · "
-            f"版本：v{prop.original_version} → v{prop.proposed_version}</p>"
-            '<article class="card">'
-            f'<p class="meta"><strong>失败步骤</strong>：{_esc(prop.failed_step_id)} '
-            f"（{_esc(prop.failure_reason)}）</p>"
-            f'<p class="meta"><strong>来源</strong>：{_source_html(prop)}</p>'
-            f'<p class="meta"><strong>修复说明</strong>：{_esc(prop.rationale)}</p>'
-            f'<p class="meta"><strong>自动验证</strong>：'
-            f'<span class="badge {_badge_for_status(prop.verification_status)}">'
-            f"{_esc(_status_label(prop.verification_status))}</span> "
-            f"{_esc(prop.verification_note)}</p>"
-            "<h2>步骤差异</h2>"
-            f"{diff_html}"
-            f"{shots_html}"
-            f"{action_html}"
-            "<h2>提案 YAML 预览</h2>"
-            f'<pre class="code">{_esc(prop.proposed_yaml)}</pre>'
-            "</article>"
+            '<a class="back" href="/#proposals">← 回到首页</a>'
+            + _head(
+                prop.flow_name,
+                [
+                    _cap(prop.status),
+                    f"第 {prop.original_version} 版改到第 {prop.proposed_version} 版",
+                    f"提案编号 {_esc(prop.proposal_id)}",
+                ],
+                is_name=True,
+            )
+            + strip
+            + _section(
+                "why",
+                "为什么要改",
+                '<dl class="facts">'
+                f"<dt>失败的步骤</dt><dd>{_esc(prop.failed_step_id)}，{_esc(_reason(prop.failure_reason))}</dd>"
+                f"<dt>来源</dt><dd>{_source_html(prop)}</dd>"
+                f"<dt>说明</dt><dd>{_esc(prop.rationale)}</dd>"
+                f"<dt>自动验证</dt><dd>{_cap(prop.verification_status)} "
+                f"{_esc(prop.verification_note)}</dd></dl>",
+            )
+            + _section("diff", "步骤差异", diff_html)
+            + (_section("shots", "截图", f'<div class="shots">{shots}</div>') if shots else "")
+            + _section("yaml", "改后的流程文件", f"<pre>{_esc(prop.proposed_yaml)}</pre>")
         )
         return HTMLResponse(_render_page(f"提案 {proposal_id}", body))
 
@@ -786,7 +684,7 @@ def create_workbench_app(
         pp, prop = _load_proposal_by_id(proposal_id)
         flow_path = _find_flow_path(prop.flow_name)
         if flow_path is None:
-            raise HTTPException(status_code=404, detail="matching flow file not found")
+            raise HTTPException(status_code=404, detail=_NO_FLOW)
         try:
             accept_proposal(pp, flow_path)
         except Exception as exc:
